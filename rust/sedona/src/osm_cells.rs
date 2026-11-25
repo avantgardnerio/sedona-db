@@ -104,31 +104,23 @@ pub async fn way_cells_plan(ctx: &SessionContext, path: &str) -> Result<Arc<dyn 
     let lines = way_lines(ctx, path).await?;
     let tagged = with_tags(ctx, path, lines).await?;
     let shapes: Arc<dyn ExecutionPlan> = Arc::new(OsmCellRowsExec::try_new(tagged)?);
-    let schema = shapes.schema();
-    let by_cell = vec![
-        PhysicalSortExpr::new_default(col("coarse", &schema)?),
-        PhysicalSortExpr::new_default(col("cell", &schema)?),
-    ];
-    let sorted = sort_each_partition(shapes, by_cell.clone())?;
-    let partitions = sorted.output_partitioning().partition_count();
-    Ok(Arc::new(OrderedRangeRepartitionExec::try_new(
-        sorted,
-        by_cell,
-        coarse_cuts(partitions),
-    )?))
+    route_by_cell(shapes)
 }
 
-/// Writes each output partition of `plan` (from [`way_cells_plan`]) to one
-/// Parquet file per level-6 cell under `dir`. Returns the files and rows written.
+/// Writes each output partition of `plan` (from one of the `*_cells_plan`s) to
+/// one Parquet file per level-6 cell, `dir/coarse=<token>/<file_name>`. Returns
+/// the files and rows written.
 pub async fn write_cells(
     plan: Arc<dyn ExecutionPlan>,
     ctx: &SessionContext,
     dir: &Path,
+    file_name: &str,
 ) -> Result<(usize, usize)> {
     let streams = execute_stream_partitioned(plan, ctx.task_ctx())?;
     let writers = streams.into_iter().map(|stream| {
         let dir = dir.to_path_buf();
-        tokio::spawn(async move { write_partition(stream, &dir).await })
+        let file_name = file_name.to_string();
+        tokio::spawn(async move { write_partition(stream, &dir, &file_name).await })
     });
     let (mut files, mut rows) = (0, 0);
     for written in futures::future::join_all(writers).await {
@@ -142,6 +134,14 @@ pub async fn write_cells(
 
 /// One line per way: `(way, geometry)`, in way order, in the way scan's ranges.
 async fn way_lines(ctx: &SessionContext, path: &str) -> Result<Arc<dyn ExecutionPlan>> {
+    let points = way_points(ctx, path).await?;
+    let points = project(points, &["way", "pos", "lon", "lat"])?;
+    Ok(Arc::new(WayLinesExec::try_new(points)?))
+}
+
+/// Every way node as `(way, pos, node, lon, lat)`, sorted by `(way, pos)` in
+/// each partition and routed into the way scan's ranges.
+async fn way_points(ctx: &SessionContext, path: &str) -> Result<Arc<dyn ExecutionPlan>> {
     let refs = ctx
         .sql(&format!(
             "SELECT id AS way, unnest(range(array_length(refs))) AS pos, unnest(refs) AS node \
@@ -163,28 +163,326 @@ async fn way_lines(ctx: &SessionContext, path: &str) -> Result<Arc<dyn Execution
         .create_physical_plan()
         .await?;
     let joined = merge_join(refs, nodes, "node", "id")?;
-
-    // (way, pos, node, id, lon, lat) → (way, pos, lon, lat)
-    let schema = joined.schema();
-    let points: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
-        ["way", "pos", "lon", "lat"]
-            .iter()
-            .map(|name| Ok((col(name, &schema)?, name.to_string())))
-            .collect::<Result<Vec<_>>>()?,
-        joined,
-    )?);
+    let points = project(joined, &["way", "pos", "node", "lon", "lat"])?;
     let schema = points.schema();
     let by_way = vec![
         PhysicalSortExpr::new_default(col("way", &schema)?),
         PhysicalSortExpr::new_default(col("pos", &schema)?),
     ];
     let points = sort_each_partition(points, by_way.clone())?;
-    let points = Arc::new(OrderedRangeRepartitionExec::try_new(
+    Ok(Arc::new(OrderedRangeRepartitionExec::try_new(
         points,
         by_way,
         int64_cuts(way_partition_cuts(path)?),
+    )?))
+}
+
+fn project(input: Arc<dyn ExecutionPlan>, columns: &[&str]) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = input.schema();
+    Ok(Arc::new(ProjectionExec::try_new(
+        columns
+            .iter()
+            .map(|name| Ok((col(name, &schema)?, name.to_string())))
+            .collect::<Result<Vec<_>>>()?,
+        input,
+    )?))
+}
+
+/// The pipeline from `path` to raw OSM ways, `(coarse, cell, id, bbox, refs,
+/// lons, lats, tags)`: every way, tagged or not, with its node ids and their
+/// coordinates in order, in each level-6 cell it passes through. For consumers
+/// that build from OSM elements, not shapes. Partitioned and sorted as
+/// [`way_cells_plan`].
+pub async fn raw_way_cells_plan(
+    ctx: &SessionContext,
+    path: &str,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let ways: Arc<dyn ExecutionPlan> = Arc::new(WayLinesExec::nodes(way_points(ctx, path).await?)?);
+    let tags = ctx
+        .sql(&format!("SELECT id, tags FROM sd_osm_ways('{path}')"))
+        .await?
+        .create_physical_plan()
+        .await?;
+    let joined = merge_join(ways, tags, "way", "id")?;
+    let ways = project(joined, &["way", "refs", "lons", "lats", "tags"])?;
+    let rows: Arc<dyn ExecutionPlan> = Arc::new(BatchMapExec::try_new(
+        "RawWayRows",
+        ways,
+        raw_way_rows_schema(),
+        raw_way_rows,
     )?);
-    Ok(Arc::new(WayLinesExec::try_new(points)?))
+    route_by_cell(rows)
+}
+
+/// The pipeline from `path` to tagged OSM nodes, `(coarse, cell, id, lon, lat,
+/// tags)`, each in the level-6 cell it's in. Partitioned and sorted as
+/// [`way_cells_plan`].
+pub async fn raw_node_cells_plan(
+    ctx: &SessionContext,
+    path: &str,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let nodes = ctx
+        .sql(&format!(
+            "SELECT id, lon, lat, tags FROM sd_osm_nodes('{path}') WHERE cardinality(tags) > 0"
+        ))
+        .await?
+        .create_physical_plan()
+        .await?;
+    let rows: Arc<dyn ExecutionPlan> = Arc::new(BatchMapExec::try_new(
+        "RawNodeRows",
+        nodes,
+        raw_node_rows_schema(),
+        raw_node_rows,
+    )?);
+    route_by_cell(rows)
+}
+
+/// Sorts rows by `(coarse, cell)` and routes them so that each level-6 cell is
+/// in one output partition.
+fn route_by_cell(rows: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = rows.schema();
+    let by_cell = vec![
+        PhysicalSortExpr::new_default(col("coarse", &schema)?),
+        PhysicalSortExpr::new_default(col("cell", &schema)?),
+    ];
+    let sorted = sort_each_partition(rows, by_cell.clone())?;
+    let partitions = sorted.output_partitioning().partition_count();
+    Ok(Arc::new(OrderedRangeRepartitionExec::try_new(
+        sorted,
+        by_cell,
+        coarse_cuts(partitions),
+    )?))
+}
+
+fn raw_way_rows_schema() -> SchemaRef {
+    let list = |item| DataType::List(Arc::new(Field::new_list_field(item, true)));
+    Arc::new(Schema::new(vec![
+        Field::new("coarse", DataType::UInt64, false),
+        Field::new("cell", DataType::UInt64, false),
+        Field::new("id", DataType::Int64, false),
+        Field::new("bbox", DataType::Struct(bbox_fields()), false),
+        Field::new("refs", list(DataType::Int64), false),
+        Field::new("lons", list(DataType::Float64), false),
+        Field::new("lats", list(DataType::Float64), false),
+        Field::new("tags", DataType::Utf8, false),
+    ]))
+}
+
+/// `(way, refs, lons, lats, tags)` → one row per level-6 cell the way passes
+/// through, with its bbox, the leaf cell of the bbox center, and tags as JSON.
+fn raw_way_rows(batch: &RecordBatch) -> Result<RecordBatch> {
+    let lons = batch.column(2).as_list::<i32>();
+    let lats = batch.column(3).as_list::<i32>();
+    let tags = batch.column(4).as_map();
+    let (mut coarse, mut cells, mut take) = (Vec::new(), Vec::new(), Vec::new());
+    let mut bounds: [Vec<f64>; 4] = Default::default();
+    let mut json = StringBuilder::new();
+    for row in 0..batch.num_rows() {
+        let xs = lons.value(row);
+        let ys = lats.value(row);
+        let (xs, ys) = (
+            xs.as_primitive::<arrow_array::types::Float64Type>()
+                .values(),
+            ys.as_primitive::<arrow_array::types::Float64Type>()
+                .values(),
+        );
+        let coords: Vec<f64> = xs
+            .iter()
+            .zip(ys.iter())
+            .flat_map(|(&x, &y)| [x, y])
+            .collect();
+        let [xmin, ymin, xmax, ymax] = extent(&coords);
+        let cell = CellID::from(LatLng::from_degrees(
+            (ymin + ymax) / 2.0,
+            (xmin + xmax) / 2.0,
+        ))
+        .0;
+        let tags_json = tags_to_json(&tag_pairs(tags, row));
+        for coarse_cell in line_covering(&coords) {
+            coarse.push(coarse_cell);
+            cells.push(cell);
+            take.push(row as u32);
+            for (bound, value) in bounds.iter_mut().zip([xmin, ymin, xmax, ymax]) {
+                bound.push(value);
+            }
+            json.append_value(&tags_json);
+        }
+    }
+    let take = arrow_array::UInt32Array::from(take);
+    let pick = |column: usize| datafusion::arrow::compute::take(batch.column(column), &take, None);
+    let bbox = StructArray::new(
+        bbox_fields(),
+        bounds
+            .into_iter()
+            .map(|values| Arc::new(Float64Array::from(values)) as ArrayRef)
+            .collect(),
+        None,
+    );
+    Ok(RecordBatch::try_new(
+        raw_way_rows_schema(),
+        vec![
+            Arc::new(arrow_array::UInt64Array::from(coarse)),
+            Arc::new(arrow_array::UInt64Array::from(cells)),
+            pick(0)?,
+            Arc::new(bbox),
+            pick(1)?,
+            pick(2)?,
+            pick(3)?,
+            Arc::new(json.finish()),
+        ],
+    )?)
+}
+
+fn raw_node_rows_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("coarse", DataType::UInt64, false),
+        Field::new("cell", DataType::UInt64, false),
+        Field::new("id", DataType::Int64, false),
+        Field::new("lon", DataType::Float64, false),
+        Field::new("lat", DataType::Float64, false),
+        Field::new("tags", DataType::Utf8, false),
+    ]))
+}
+
+/// `(id, lon, lat, tags)` → the node's level-6 cell and leaf cell, tags as JSON.
+fn raw_node_rows(batch: &RecordBatch) -> Result<RecordBatch> {
+    let lons = batch
+        .column(1)
+        .as_primitive::<arrow_array::types::Float64Type>();
+    let lats = batch
+        .column(2)
+        .as_primitive::<arrow_array::types::Float64Type>();
+    let tags = batch.column(3).as_map();
+    let (mut coarse, mut cells) = (Vec::new(), Vec::new());
+    let mut json = StringBuilder::new();
+    for row in 0..batch.num_rows() {
+        let cell = CellID::from(LatLng::from_degrees(lats.value(row), lons.value(row)));
+        coarse.push(cell.parent(COARSE_LEVEL as u64).0);
+        cells.push(cell.0);
+        json.append_value(tags_to_json(&tag_pairs(tags, row)));
+    }
+    Ok(RecordBatch::try_new(
+        raw_node_rows_schema(),
+        vec![
+            Arc::new(arrow_array::UInt64Array::from(coarse)),
+            Arc::new(arrow_array::UInt64Array::from(cells)),
+            batch.column(0).clone(),
+            batch.column(1).clone(),
+            batch.column(2).clone(),
+            Arc::new(json.finish()),
+        ],
+    )?)
+}
+
+/// A function applied to each batch, with the schema it produces: for
+/// per-row transforms that need no state across batches.
+type BatchFn = fn(&RecordBatch) -> Result<RecordBatch>;
+
+#[derive(Debug)]
+pub struct BatchMapExec {
+    name: &'static str,
+    input: Arc<dyn ExecutionPlan>,
+    schema: SchemaRef,
+    f: BatchFn,
+    properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
+}
+
+impl BatchMapExec {
+    fn try_new(
+        name: &'static str,
+        input: Arc<dyn ExecutionPlan>,
+        schema: SchemaRef,
+        f: BatchFn,
+    ) -> Result<Self> {
+        let properties = PlanProperties::new(
+            EquivalenceProperties::new(schema.clone()),
+            input.output_partitioning().clone(),
+            input.pipeline_behavior(),
+            input.boundedness(),
+        );
+        Ok(Self {
+            name,
+            input,
+            schema,
+            f,
+            properties: Arc::new(properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+        })
+    }
+}
+
+impl DisplayAs for BatchMapExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "BatchMapExec: {}", self.name)
+    }
+}
+
+impl ExecutionPlan for BatchMapExec {
+    fn name(&self) -> &str {
+        "BatchMapExec"
+    }
+
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [input] = children.as_slice() else {
+            return internal_err!("BatchMapExec expects exactly one child");
+        };
+        Ok(Arc::new(BatchMapExec::try_new(
+            self.name,
+            input.clone(),
+            self.schema.clone(),
+            self.f,
+        )?))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        ctx: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let input = self.input.execute(partition, ctx)?;
+        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let f = self.f;
+        let stream = input.map(move |batch| {
+            let timer = metrics.elapsed_compute().timer();
+            let out = batch.and_then(|batch| f(&batch));
+            timer.done();
+            if let Ok(out) = &out {
+                metrics.record_output(out.num_rows());
+            }
+            out
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema.clone(),
+            stream,
+        )))
+    }
 }
 
 /// `(way, geometry, tags)`: the lines joined to their ways' tags. The lines'
@@ -611,20 +909,25 @@ fn tags_to_json(tags: &[(&str, &str)]) -> String {
 }
 
 /// Writes one partition's rows, sorted by `(coarse, cell)`, starting a new file
-/// at each new coarse cell.
+/// at each new coarse cell. The `coarse` column becomes the folder name.
 async fn write_partition(
     mut stream: SendableRecordBatchStream,
     dir: &Path,
+    file_name: &str,
 ) -> Result<(usize, usize)> {
-    let file_schema = Arc::new(Schema::new(cell_rows_schema().fields()[1..].to_vec()));
-    let props = WriterProperties::builder()
+    let file_schema = Arc::new(Schema::new(stream.schema().fields()[1..].to_vec()));
+    let mut props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::default()))
-        .set_max_row_group_row_count(Some(ROW_GROUP_SIZE))
-        .set_key_value_metadata(Some(vec![datafusion::parquet::file::metadata::KeyValue::new(
-            "geo".to_string(),
-            r#"{"version":"1.1.0","primary_column":"geom","columns":{"geom":{"encoding":"WKB","geometry_types":[]}}}"#.to_string(),
-        )]))
-        .build();
+        .set_max_row_group_row_count(Some(ROW_GROUP_SIZE));
+    if file_schema.column_with_name("geom").is_some() {
+        props = props.set_key_value_metadata(Some(vec![
+            datafusion::parquet::file::metadata::KeyValue::new(
+                "geo".to_string(),
+                r#"{"version":"1.1.0","primary_column":"geom","columns":{"geom":{"encoding":"WKB","geometry_types":[]}}}"#.to_string(),
+            ),
+        ]));
+    }
+    let props = props.build();
     let (mut files, mut rows) = (0, 0);
     let mut current: Option<(u64, ArrowWriter<File>)> = None;
     while let Some(batch) = stream.next().await {
@@ -646,7 +949,7 @@ async fn write_partition(
                 let token = CellID(cell).to_token();
                 let folder = dir.join(format!("coarse={token}"));
                 fs::create_dir_all(&folder)?;
-                let file = File::create(folder.join("data_0.parquet"))?;
+                let file = File::create(folder.join(file_name))?;
                 current = Some((
                     cell,
                     ArrowWriter::try_new(file, file_schema.clone(), Some(props.clone()))?,

@@ -36,7 +36,7 @@ use datafusion::physical_plan::{
 };
 use futures::StreamExt;
 use sedona::context::SedonaContext;
-use sedona::osm_cells::{way_cells_plan, write_cells};
+use sedona::osm_cells::{raw_node_cells_plan, raw_way_cells_plan, way_cells_plan, write_cells};
 use sedona::osm_lines::WayLinesExec;
 use sedona::osm_provider::{node_partition_cuts, way_partition_cuts};
 use sedona::range_repartition::OrderedRangeRepartitionExec;
@@ -288,9 +288,41 @@ async fn ways_written_to_cell_files() {
     let start = Instant::now();
     let ctx = SedonaContext::new_local_interactive().await.unwrap();
     let plan = way_cells_plan(&ctx.ctx, &path).await.unwrap();
-    let (files, rows) = write_cells(plan, &ctx.ctx, &out).await.unwrap();
+    let (files, rows) = write_cells(plan, &ctx.ctx, &out, "data_0.parquet")
+        .await
+        .unwrap();
     println!(
         "{rows} rows in {files} cell files under {}, {:.1} s",
+        out.display(),
+        start.elapsed().as_secs_f64()
+    );
+}
+
+/// End to end, raw: every way with its node ids and coordinates, and every
+/// tagged node, in level-6 S2 cell files under `SEDONA_OSM_OUT`
+/// (`coarse=<token>/ways.parquet` and `nodes.parquet`), for consumers that
+/// build from OSM elements.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs SEDONA_OSM_PBF pointing at a .osm.pbf file, and SEDONA_OSM_OUT"]
+async fn raw_osm_written_to_cell_files() {
+    let path = std::env::var("SEDONA_OSM_PBF").expect("SEDONA_OSM_PBF");
+    let out = std::path::PathBuf::from(std::env::var("SEDONA_OSM_OUT").expect("SEDONA_OSM_OUT"));
+    let start = Instant::now();
+    let ctx = SedonaContext::new_local_interactive().await.unwrap();
+    let plan = raw_way_cells_plan(&ctx.ctx, &path).await.unwrap();
+    let (files, rows) = write_cells(plan, &ctx.ctx, &out, "ways.parquet")
+        .await
+        .unwrap();
+    println!(
+        "{rows} way rows in {files} ways files, {:.1} s",
+        start.elapsed().as_secs_f64()
+    );
+    let plan = raw_node_cells_plan(&ctx.ctx, &path).await.unwrap();
+    let (files, rows) = write_cells(plan, &ctx.ctx, &out, "nodes.parquet")
+        .await
+        .unwrap();
+    println!(
+        "{rows} tagged nodes in {files} nodes files under {}, {:.1} s",
         out.display(),
         start.elapsed().as_secs_f64()
     );
