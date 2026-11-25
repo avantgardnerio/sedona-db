@@ -15,21 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! `sd_osm_nodes('file.osm.pbf')`: the nodes of an OpenStreetMap PBF file as a table.
+//! `sd_osm_nodes('file.osm.pbf')` and `sd_osm_ways('file.osm.pbf')`: the nodes and
+//! the ways of an OpenStreetMap PBF file as tables.
 //!
 //! On open, the file's blob headers are walked into an index (each blob's data is
 //! skipped, not read). A file sorted by type then id (`Sort.Type_then_ID`) holds all
 //! node blobs, then all way blobs, then all relation blobs, so the two boundaries are
-//! found by binary search, decoding only a few blobs. The node blobs are then split
+//! found by binary search, decoding only a few blobs. A table's blobs are then split
 //! into one contiguous run per core, balanced by compressed bytes, and each run is a
-//! partition emitting one batch per blob.
+//! partition emitting one batch per blob. A table never reads another table's blobs.
 //!
 //! Sizes go to the `log` crate at info level (`RUST_LOG=sedona::osm_provider=info`):
 //! the index, each partition's share, and per partition its rows, batches and
 //! largest batch in memory.
-use std::{fmt::Debug, sync::Arc, time::Instant};
+use std::{fmt::Debug, ops::Range, sync::Arc, time::Instant};
 
-use arrow_array::{Float64Array, Int64Array, RecordBatch};
+use arrow_array::builder::{Int64Builder, ListBuilder};
+use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::streaming::StreamingTable;
 use datafusion::catalog::{TableFunctionImpl, TableProvider};
@@ -45,6 +47,8 @@ use osmpbf::{BlobReader, BlobType, ByteOffset, Element, PrimitiveBlock};
 
 const MB: f64 = 1024.0 * 1024.0;
 
+type Reader = BlobReader<std::io::BufReader<std::fs::File>>;
+
 /// Every data blob in a file, in file order, as parallel arrays.
 #[derive(Debug)]
 struct BlobIndex {
@@ -57,53 +61,110 @@ struct BlobIndex {
     relations: usize,
 }
 
-#[derive(Debug, Default)]
-pub struct OsmNodesFunction {}
+/// Which of the file's tables a function reads.
+#[derive(Debug, Clone, Copy)]
+enum Table {
+    Nodes,
+    Ways,
+}
 
-impl TableFunctionImpl for OsmNodesFunction {
-    fn call(&self, exprs: &[Expr]) -> Result<Arc<dyn TableProvider>> {
-        let path = match exprs {
-            [Expr::Literal(scalar, _)] => match scalar.cast_to(&DataType::Utf8)? {
-                ScalarValue::Utf8(Some(path)) => path,
-                _ => return plan_err!("sd_osm_nodes() expected a file path"),
-            },
-            _ => return plan_err!("sd_osm_nodes() expected 1 literal argument, a file path"),
-        };
-        let index = Arc::new(BlobIndex::build(&path)?);
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let partitions: Vec<Arc<dyn PartitionStream>> = split(&index, 0..index.ways, cores)
-            .into_iter()
-            .enumerate()
-            .map(|(partition, blobs)| {
-                info!(
-                    "osm partition {partition}: blobs {}..{} ({}), {:.1} MB compressed",
-                    blobs.start,
-                    blobs.end,
-                    blobs.len(),
-                    index.bytes(blobs.clone()) as f64 / MB
-                );
-                Arc::new(OsmNodes {
-                    path: path.clone(),
-                    schema: nodes_schema(),
-                    index: index.clone(),
-                    partition,
-                    blobs,
-                }) as Arc<dyn PartitionStream>
-            })
-            .collect();
-        Ok(Arc::new(StreamingTable::try_new(
-            nodes_schema(),
-            partitions,
-        )?))
+#[derive(Debug)]
+pub struct OsmTableFunction {
+    table: Table,
+}
+
+impl OsmTableFunction {
+    pub fn nodes() -> Self {
+        Self {
+            table: Table::Nodes,
+        }
+    }
+
+    pub fn ways() -> Self {
+        Self { table: Table::Ways }
     }
 }
 
-fn nodes_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("lat", DataType::Float64, false),
-        Field::new("lon", DataType::Float64, false),
-    ]))
+impl TableFunctionImpl for OsmTableFunction {
+    fn call(&self, exprs: &[Expr]) -> Result<Arc<dyn TableProvider>> {
+        let name = self.table.function_name();
+        let path = match exprs {
+            [Expr::Literal(scalar, _)] => match scalar.cast_to(&DataType::Utf8)? {
+                ScalarValue::Utf8(Some(path)) => path,
+                _ => return plan_err!("{name}() expected a file path"),
+            },
+            _ => return plan_err!("{name}() expected 1 literal argument, a file path"),
+        };
+        let index = Arc::new(BlobIndex::build(&path)?);
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let schema = self.table.schema();
+        let partitions: Vec<Arc<dyn PartitionStream>> =
+            split(&index, self.table.blobs(&index), cores)
+                .into_iter()
+                .enumerate()
+                .map(|(partition, blobs)| {
+                    info!(
+                        "osm {name} partition {partition}: blobs {}..{} ({}), {:.1} MB compressed",
+                        blobs.start,
+                        blobs.end,
+                        blobs.len(),
+                        index.bytes(blobs.clone()) as f64 / MB
+                    );
+                    Arc::new(OsmPartition {
+                        path: path.clone(),
+                        table: self.table,
+                        schema: schema.clone(),
+                        index: index.clone(),
+                        partition,
+                        blobs,
+                    }) as Arc<dyn PartitionStream>
+                })
+                .collect();
+        Ok(Arc::new(StreamingTable::try_new(schema, partitions)?))
+    }
+}
+
+impl Table {
+    fn function_name(self) -> &'static str {
+        match self {
+            Table::Nodes => "sd_osm_nodes",
+            Table::Ways => "sd_osm_ways",
+        }
+    }
+
+    fn schema(self) -> SchemaRef {
+        let fields = match self {
+            Table::Nodes => vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("lat", DataType::Float64, false),
+                Field::new("lon", DataType::Float64, false),
+            ],
+            Table::Ways => vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new(
+                    "refs",
+                    DataType::List(Arc::new(Field::new_list_field(DataType::Int64, true))),
+                    false,
+                ),
+            ],
+        };
+        Arc::new(Schema::new(fields))
+    }
+
+    fn blobs(self, index: &BlobIndex) -> Range<usize> {
+        match self {
+            Table::Nodes => 0..index.ways,
+            Table::Ways => index.ways..index.relations,
+        }
+    }
+
+    /// The rows of this table in one decoded block, as columns.
+    fn columns(self, block: &PrimitiveBlock) -> Vec<ArrayRef> {
+        match self {
+            Table::Nodes => node_columns(block),
+            Table::Ways => way_columns(block),
+        }
+    }
 }
 
 impl BlobIndex {
@@ -140,25 +201,18 @@ impl BlobIndex {
         Ok(index)
     }
 
-    fn bytes(&self, blobs: std::ops::Range<usize>) -> u64 {
+    fn bytes(&self, blobs: Range<usize>) -> u64 {
         self.sizes[blobs].iter().map(|&size| size as u64).sum()
     }
 }
 
 /// The first blob holding something after `kind` in a type-sorted file, by binary
 /// search: blobs before it are all `kind` or earlier, blobs from it on are later.
-fn first_blob_past(
-    reader: &mut BlobReader<std::io::BufReader<std::fs::File>>,
-    offsets: &[u64],
-    kind: Kind,
-) -> Result<usize> {
+fn first_blob_past(reader: &mut Reader, offsets: &[u64], kind: Kind) -> Result<usize> {
     let (mut lo, mut hi) = (0, offsets.len());
     while lo < hi {
         let mid = (lo + hi) / 2;
-        let blob = reader
-            .blob_from_offset(ByteOffset(offsets[mid]))
-            .map_err(external)?;
-        let block = blob.to_primitiveblock().map_err(external)?;
+        let block = read_block(reader, offsets[mid])?;
         if block_kind(&block) <= kind {
             lo = mid + 1;
         } else {
@@ -185,11 +239,7 @@ fn block_kind(block: &PrimitiveBlock) -> Kind {
 }
 
 /// Splits `blobs` into up to `parts` contiguous runs of about equal compressed bytes.
-fn split(
-    index: &BlobIndex,
-    blobs: std::ops::Range<usize>,
-    parts: usize,
-) -> Vec<std::ops::Range<usize>> {
+fn split(index: &BlobIndex, blobs: Range<usize>, parts: usize) -> Vec<Range<usize>> {
     let total = index.bytes(blobs.clone());
     let mut runs = Vec::with_capacity(parts);
     let (mut start, mut sum) = (blobs.start, 0u64);
@@ -207,15 +257,16 @@ fn split(
 }
 
 #[derive(Debug)]
-struct OsmNodes {
+struct OsmPartition {
     path: String,
+    table: Table,
     schema: SchemaRef,
     index: Arc<BlobIndex>,
     partition: usize,
-    blobs: std::ops::Range<usize>,
+    blobs: Range<usize>,
 }
 
-impl PartitionStream for OsmNodes {
+impl PartitionStream for OsmPartition {
     fn schema(&self) -> &SchemaRef {
         &self.schema
     }
@@ -223,8 +274,9 @@ impl PartitionStream for OsmNodes {
     fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let batches: Box<dyn Iterator<Item = Result<RecordBatch>> + Send> =
             match BlobReader::seekable_from_path(&self.path) {
-                Ok(reader) => Box::new(NodeBatches {
+                Ok(reader) => Box::new(Batches {
                     reader,
+                    table: self.table,
                     schema: self.schema.clone(),
                     index: self.index.clone(),
                     partition: self.partition,
@@ -245,25 +297,27 @@ impl PartitionStream for OsmNodes {
 }
 
 /// One partition's blobs, decoded one at a time into batches.
-struct NodeBatches {
-    reader: BlobReader<std::io::BufReader<std::fs::File>>,
+struct Batches {
+    reader: Reader,
+    table: Table,
     schema: SchemaRef,
     index: Arc<BlobIndex>,
     partition: usize,
-    blobs: std::ops::Range<usize>,
+    blobs: Range<usize>,
     rows: usize,
     batches: usize,
     largest: usize,
     start: Instant,
 }
 
-impl Iterator for NodeBatches {
+impl Iterator for Batches {
     type Item = Result<RecordBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let Some(blob) = self.blobs.next() else {
             info!(
-                "osm partition {} done: {} rows in {} batches, largest batch {:.1} MB, {} ms",
+                "osm {} partition {} done: {} rows in {} batches, largest batch {:.1} MB, {} ms",
+                self.table.function_name(),
                 self.partition,
                 self.rows,
                 self.batches,
@@ -272,7 +326,12 @@ impl Iterator for NodeBatches {
             );
             return None;
         };
-        let batch = node_batch(&mut self.reader, self.index.offsets[blob], &self.schema);
+        let batch = read_block(&mut self.reader, self.index.offsets[blob]).and_then(|block| {
+            Ok(RecordBatch::try_new(
+                self.schema.clone(),
+                self.table.columns(&block),
+            )?)
+        });
         if let Ok(batch) = &batch {
             self.rows += batch.num_rows();
             self.batches += 1;
@@ -282,17 +341,15 @@ impl Iterator for NodeBatches {
     }
 }
 
-/// The nodes in the blob at `offset`.
-fn node_batch(
-    reader: &mut BlobReader<std::io::BufReader<std::fs::File>>,
-    offset: u64,
-    schema: &SchemaRef,
-) -> Result<RecordBatch> {
-    let block = reader
+fn read_block(reader: &mut Reader, offset: u64) -> Result<PrimitiveBlock> {
+    reader
         .blob_from_offset(ByteOffset(offset))
         .map_err(external)?
         .to_primitiveblock()
-        .map_err(external)?;
+        .map_err(external)
+}
+
+fn node_columns(block: &PrimitiveBlock) -> Vec<ArrayRef> {
     let (mut ids, mut lats, mut lons) = (Vec::new(), Vec::new(), Vec::new());
     block.for_each_element(|element| match element {
         Element::DenseNode(node) => {
@@ -307,14 +364,26 @@ fn node_batch(
         }
         _ => {}
     });
-    Ok(RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(Int64Array::from(ids)),
-            Arc::new(Float64Array::from(lats)),
-            Arc::new(Float64Array::from(lons)),
-        ],
-    )?)
+    vec![
+        Arc::new(Int64Array::from(ids)),
+        Arc::new(Float64Array::from(lats)),
+        Arc::new(Float64Array::from(lons)),
+    ]
+}
+
+fn way_columns(block: &PrimitiveBlock) -> Vec<ArrayRef> {
+    let mut ids = Vec::new();
+    let mut refs = ListBuilder::new(Int64Builder::new());
+    block.for_each_element(|element| {
+        if let Element::Way(way) = element {
+            ids.push(way.id());
+            for node in way.refs() {
+                refs.values().append_value(node);
+            }
+            refs.append(true);
+        }
+    });
+    vec![Arc::new(Int64Array::from(ids)), Arc::new(refs.finish())]
 }
 
 fn external(e: osmpbf::Error) -> DataFusionError {
