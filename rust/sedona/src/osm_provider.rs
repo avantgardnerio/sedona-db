@@ -48,7 +48,7 @@ use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::prelude::Expr;
 use datafusion_common::{plan_err, DataFusionError, ScalarValue};
 use log::info;
-use osmpbf::{BlobReader, BlobType, ByteOffset, Element, PrimitiveBlock};
+use osmpbf::{BlobReader, BlobType, ByteOffset, PrimitiveBlock};
 
 const MB: f64 = 1024.0 * 1024.0;
 
@@ -143,6 +143,7 @@ impl Table {
                 Field::new("id", DataType::Int64, false),
                 Field::new("lat", DataType::Float64, false),
                 Field::new("lon", DataType::Float64, false),
+                Field::new("tags", DataType::Map(tag_entries_field(), false), false),
             ],
             Table::Ways => vec![
                 Field::new("id", DataType::Int64, false),
@@ -357,23 +358,27 @@ fn read_block(reader: &mut Reader, offset: u64) -> Result<PrimitiveBlock> {
 
 fn node_columns(block: &PrimitiveBlock) -> Vec<ArrayRef> {
     let (mut ids, mut lats, mut lons) = (Vec::new(), Vec::new(), Vec::new());
-    block.for_each_element(|element| match element {
-        Element::DenseNode(node) => {
+    let mut tags = Tags::default();
+    for group in block.groups() {
+        // Sorted files write nodes as DenseNodes; plain nodes are allowed too.
+        for node in group.dense_nodes() {
             ids.push(node.id());
             lats.push(node.lat());
             lons.push(node.lon());
+            tags.append(node.raw_tags());
         }
-        Element::Node(node) => {
+        for node in group.nodes() {
             ids.push(node.id());
             lats.push(node.lat());
             lons.push(node.lon());
+            tags.append(node.raw_tags().map(|(k, v)| (k as i32, v as i32)));
         }
-        _ => {}
-    });
+    }
     vec![
         Arc::new(Int64Array::from(ids)),
         Arc::new(Float64Array::from(lats)),
         Arc::new(Float64Array::from(lons)),
+        tags.finish(string_dictionary(block.raw_stringtable())),
     ]
 }
 
@@ -381,20 +386,18 @@ fn way_columns(block: &PrimitiveBlock) -> Vec<ArrayRef> {
     let mut ids = Vec::new();
     let mut refs = ListBuilder::new(Int64Builder::new());
     let mut tags = Tags::default();
-    let mut strings = None;
     for way in block.groups().flat_map(|group| group.ways()) {
         ids.push(way.id());
         for node in way.refs() {
             refs.values().append_value(node);
         }
         refs.append(true);
-        tags.append(way.raw_tags());
-        strings.get_or_insert_with(|| string_dictionary(way.raw_stringtable()));
+        tags.append(way.raw_tags().map(|(k, v)| (k as i32, v as i32)));
     }
     vec![
         Arc::new(Int64Array::from(ids)),
         Arc::new(refs.finish()),
-        tags.finish(strings.unwrap_or_else(|| string_dictionary(&[]))),
+        tags.finish(string_dictionary(block.raw_stringtable())),
     ]
 }
 
@@ -430,13 +433,13 @@ struct Tags {
 }
 
 impl Tags {
-    fn append(&mut self, tags: impl Iterator<Item = (u32, u32)>) {
+    fn append(&mut self, tags: impl Iterator<Item = (i32, i32)>) {
         if self.offsets.is_empty() {
             self.offsets.push(0);
         }
         for (key, value) in tags {
-            self.keys.push(key as i32);
-            self.values.push(value as i32);
+            self.keys.push(key);
+            self.values.push(value);
         }
         self.offsets.push(self.keys.len() as i32);
     }
