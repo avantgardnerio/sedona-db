@@ -397,18 +397,25 @@ fn dir_size(dir: &str) -> u64 {
 /// A context whose sorts spill instead of holding everything in memory: with
 /// `SEDONA_MEMORY_LIMIT_GB` set, a fair spill pool of that size, spilling under
 /// `SEDONA_SPILL_DIR`, which a limit requires: the system temp dir, the
-/// default, may be a tmpfs, where spilling only moves the memory. Without the
-/// limit the pool is unbounded and nothing ever spills.
+/// default, may be a tmpfs, where spilling only moves the memory. Spills may use
+/// up to `SEDONA_SPILL_MAX_GB` of disk (1500 by default; DataFusion's own
+/// default, 100 GB, stopped the planet a third into its first sort). Without
+/// the limit the pool is unbounded and nothing ever spills.
 async fn spilling_context() -> SedonaContext {
     let mut runtime = RuntimeEnvBuilder::new();
     if let Ok(gb) = std::env::var("SEDONA_MEMORY_LIMIT_GB") {
         let bytes = gb.parse::<usize>().expect("SEDONA_MEMORY_LIMIT_GB") << 30;
         let dir = std::env::var("SEDONA_SPILL_DIR")
             .expect("SEDONA_MEMORY_LIMIT_GB needs SEDONA_SPILL_DIR, a directory on disk");
+        let spill_gb: u64 = std::env::var("SEDONA_SPILL_MAX_GB")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1500);
         std::fs::create_dir_all(&dir).unwrap();
         runtime = runtime
             .with_memory_pool(Arc::new(FairSpillPool::new(bytes)))
-            .with_temp_file_path(dir);
+            .with_temp_file_path(dir)
+            .with_max_temp_directory_size(spill_gb << 30);
     }
     SedonaContext::new_local_interactive_with_runtime_env(runtime.build_arc().unwrap())
         .await
