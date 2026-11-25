@@ -108,27 +108,25 @@ impl OsmTableFunction {
 /// in `[cuts[p-1], cuts[p])`: these are the cuts that range-partition anything
 /// keyed by node id the same way. One blob decode per partition.
 pub fn node_partition_cuts(path: &str) -> Result<Vec<i64>> {
+    partition_cuts(path, Table::Nodes)
+}
+
+/// The way ids where `sd_osm_ways(path)`'s partitions after the first begin,
+/// as [`node_partition_cuts`] is for nodes.
+pub fn way_partition_cuts(path: &str) -> Result<Vec<i64>> {
+    partition_cuts(path, Table::Ways)
+}
+
+fn partition_cuts(path: &str, table: Table) -> Result<Vec<i64>> {
     let index = BlobIndex::build(path)?;
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut reader = BlobReader::seekable_from_path(path).map_err(external)?;
     let mut cuts = Vec::new();
-    for blobs in split(&index, Table::Nodes.blobs(&index), cores)
-        .iter()
-        .skip(1)
-    {
+    for blobs in split(&index, table.blobs(&index), cores).iter().skip(1) {
         let block = read_block(&mut reader, index.offsets[blobs.start])?;
-        let first = block
-            .groups()
-            .flat_map(|group| group.dense_nodes().map(|node| node.id()).take(1))
-            .chain(
-                block
-                    .groups()
-                    .flat_map(|group| group.nodes().map(|node| node.id())),
-            )
-            .next();
-        match first {
+        match table.first_id(&block) {
             Some(id) => cuts.push(id),
-            None => return plan_err!("node blob {} holds no nodes", blobs.start),
+            None => return plan_err!("blob {} holds no {table:?}", blobs.start),
         }
     }
     Ok(cuts)
@@ -351,6 +349,21 @@ impl Table {
             ],
         };
         Arc::new(Schema::new(fields))
+    }
+
+    /// The first id of this table's elements in a block.
+    fn first_id(self, block: &PrimitiveBlock) -> Option<i64> {
+        let mut groups = block.groups();
+        match self {
+            Table::Nodes => groups.find_map(|group| {
+                group
+                    .dense_nodes()
+                    .map(|node| node.id())
+                    .chain(group.nodes().map(|node| node.id()))
+                    .next()
+            }),
+            Table::Ways => groups.find_map(|group| group.ways().map(|way| way.id()).next()),
+        }
     }
 
     fn blobs(self, index: &BlobIndex) -> Range<usize> {
