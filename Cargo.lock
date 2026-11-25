@@ -5848,6 +5848,7 @@ dependencies = [
  "futures",
  "geo-traits",
  "geo-types",
+ "log",
  "object_store",
  "osmpbf",
  "parking_lot",
