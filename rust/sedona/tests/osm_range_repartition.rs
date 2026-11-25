@@ -38,9 +38,11 @@ use datafusion::physical_plan::{
 };
 use futures::StreamExt;
 use sedona::context::SedonaContext;
-use sedona::osm_cells::{raw_node_cells_plan, raw_way_cells_plan, way_cells_plan, write_cells};
+use sedona::osm_cells::{
+    raw_node_cells_plan, raw_way_cells_plan, way_cells_plan, write_cells, written,
+};
 use sedona::osm_lines::WayLinesExec;
-use sedona::osm_provider::{node_partition_cuts, way_partition_cuts};
+use sedona::osm_provider::{node_partition_cuts, scan_progress, way_partition_cuts};
 use sedona::range_repartition::OrderedRangeRepartitionExec;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -312,6 +314,7 @@ async fn raw_osm_written_to_cell_files() {
     let out = std::path::PathBuf::from(std::env::var("SEDONA_OSM_OUT").expect("SEDONA_OSM_OUT"));
     let start = Instant::now();
     let ctx = spilling_context().await;
+    let _reporter = report_progress(start);
     let plan = raw_way_cells_plan(&ctx.ctx, &path).await.unwrap();
     let (files, rows) = write_cells(plan, &ctx.ctx, &out, "ways.parquet")
         .await
@@ -329,6 +332,66 @@ async fn raw_osm_written_to_cell_files() {
         out.display(),
         start.elapsed().as_secs_f64()
     );
+}
+
+/// Prints a progress line every `SEDONA_PROGRESS_SECS` (30 by default) until
+/// dropped: elapsed time, each scan's share of its blobs decoded, memory, the
+/// spill directory's size, and the files and rows written so far. Scans show
+/// the first phase; while sorts run, spill and memory move; then rows written.
+fn report_progress(start: Instant) -> tokio::task::JoinHandle<()> {
+    let secs = std::env::var("SEDONA_PROGRESS_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+    let spill = std::env::var("SEDONA_SPILL_DIR").ok();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(secs));
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let scans: Vec<_> = scan_progress()
+                .into_iter()
+                .map(|(name, done, total)| {
+                    format!("{name} {:.0}%", 100.0 * done as f64 / total.max(1) as f64)
+                })
+                .collect();
+            let (files, rows) = written();
+            let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+            println!(
+                "[{:6.0} s] rss {:.1} GB, spill {:.1} GB, written {files} files {rows} rows; {}",
+                start.elapsed().as_secs_f64(),
+                gb(rss_bytes()),
+                gb(spill.as_deref().map(dir_size).unwrap_or(0)),
+                scans.join(", ")
+            );
+        }
+    })
+}
+
+fn rss_bytes() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|line| line.starts_with("VmRSS:"))
+                .and_then(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
+        })
+        .map(|kb| kb * 1024)
+        .unwrap_or(0)
+}
+
+fn dir_size(dir: &str) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.metadata() {
+            Ok(meta) if meta.is_dir() => dir_size(&entry.path().to_string_lossy()),
+            Ok(meta) => meta.len(),
+            Err(_) => 0,
+        })
+        .sum()
 }
 
 /// A context whose sorts spill instead of holding everything in memory: with

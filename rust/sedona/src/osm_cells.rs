@@ -37,6 +37,7 @@
 use std::fmt::{self, Formatter};
 use std::fs::{self, File};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use arrow_array::builder::{BinaryBuilder, StringBuilder, UInt64Builder};
@@ -908,6 +909,18 @@ fn tags_to_json(tags: &[(&str, &str)]) -> String {
     serde_json::Value::Object(map).to_string()
 }
 
+static FILES_WRITTEN: AtomicUsize = AtomicUsize::new(0);
+static ROWS_WRITTEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Files opened and rows written by [`write_cells`] so far, across all calls:
+/// progress for long runs.
+pub fn written() -> (usize, usize) {
+    (
+        FILES_WRITTEN.load(Ordering::Relaxed),
+        ROWS_WRITTEN.load(Ordering::Relaxed),
+    )
+}
+
 /// Writes one partition's rows, sorted by `(coarse, cell)`, starting a new file
 /// at each new coarse cell. The `coarse` column becomes the folder name.
 async fn write_partition(
@@ -955,12 +968,14 @@ async fn write_partition(
                     ArrowWriter::try_new(file, file_schema.clone(), Some(props.clone()))?,
                 ));
                 files += 1;
+                FILES_WRITTEN.fetch_add(1, Ordering::Relaxed);
             }
             let slice = batch.slice(start, end - start);
             let columns = slice.columns()[1..].to_vec();
             let (_, writer) = current.as_mut().expect("writer just opened");
             writer.write(&RecordBatch::try_new(file_schema.clone(), columns)?)?;
             rows += end - start;
+            ROWS_WRITTEN.fetch_add(end - start, Ordering::Relaxed);
             start = end;
         }
     }

@@ -33,6 +33,8 @@
 //! Sizes go to the `log` crate at info level (`RUST_LOG=sedona::osm_provider=info`):
 //! the index, each partition's share, and per partition its rows, batches and
 //! largest batch in memory.
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::{fmt::Debug, ops::Range, sync::Arc, time::Instant};
 
 use arrow_array::builder::{Int64Builder, ListBuilder};
@@ -209,6 +211,7 @@ struct OsmScanExec {
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
+    progress: Arc<ScanProgress>,
 }
 
 impl OsmScanExec {
@@ -227,6 +230,19 @@ impl OsmScanExec {
             EmissionType::Incremental,
             Boundedness::Bounded,
         );
+        let columns: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        let progress = Arc::new(ScanProgress {
+            name: format!("{}[{}]", table.table.function_name(), columns.join(",")),
+            total: table
+                .partitions
+                .iter()
+                .map(|p| table.index.bytes(p.clone()))
+                .sum(),
+            done: AtomicU64::new(0),
+        });
+        if let Ok(mut scans) = SCANS.lock() {
+            scans.push(progress.clone());
+        }
         Ok(Self {
             path: table.path.clone(),
             table: table.table,
@@ -236,6 +252,7 @@ impl OsmScanExec {
             schema,
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            progress,
         })
     }
 }
@@ -310,6 +327,7 @@ impl ExecutionPlan for OsmScanExec {
             partition,
             blobs: blobs.clone(),
             metrics: BaselineMetrics::new(&self.metrics, partition),
+            progress: self.progress.clone(),
             batches: 0,
             largest: 0,
             start: Instant::now(),
@@ -484,9 +502,35 @@ struct Batches {
     partition: usize,
     blobs: Range<usize>,
     metrics: BaselineMetrics,
+    progress: Arc<ScanProgress>,
     batches: usize,
     largest: usize,
     start: Instant,
+}
+
+/// How far one scan has read: compressed bytes decoded of its total. Every
+/// scan registers one when it's planned; [`scan_progress`] lists them.
+#[derive(Debug)]
+pub struct ScanProgress {
+    pub name: String,
+    pub total: u64,
+    pub done: AtomicU64,
+}
+
+static SCANS: Mutex<Vec<Arc<ScanProgress>>> = Mutex::new(Vec::new());
+
+/// Every scan planned so far, as (name, compressed bytes decoded, total), in
+/// the order they were planned.
+pub fn scan_progress() -> Vec<(String, u64, u64)> {
+    SCANS
+        .lock()
+        .map(|scans| {
+            scans
+                .iter()
+                .map(|s| (s.name.clone(), s.done.load(Ordering::Relaxed), s.total))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl Iterator for Batches {
@@ -510,6 +554,9 @@ impl Iterator for Batches {
         let timer = elapsed.timer();
         let batch = self.batch(blob);
         timer.done();
+        self.progress
+            .done
+            .fetch_add(self.index.sizes[blob] as u64, Ordering::Relaxed);
         if let Ok(batch) = &batch {
             self.metrics.record_output(batch.num_rows());
             self.batches += 1;
