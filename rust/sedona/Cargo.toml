@@ -110,3 +110,4 @@ tokio = { workspace = true }
 url = { workspace = true }
 osmpbf = "0.3.8"
 log = { workspace = true }
+s2 = "0.2.0"

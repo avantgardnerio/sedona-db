@@ -36,6 +36,7 @@ use datafusion::physical_plan::{
 };
 use futures::StreamExt;
 use sedona::context::SedonaContext;
+use sedona::osm_cells::{way_cells_plan, write_cells};
 use sedona::osm_lines::WayLinesExec;
 use sedona::osm_provider::{node_partition_cuts, way_partition_cuts};
 use sedona::range_repartition::OrderedRangeRepartitionExec;
@@ -275,4 +276,22 @@ async fn refs_by_node(ctx: &SedonaContext, path: &str) -> (Arc<dyn ExecutionPlan
         .unwrap(),
     );
     (ranged, cuts)
+}
+
+/// End to end: the file's ways as shapes in level-6 S2 cell files under
+/// `SEDONA_OSM_OUT` (one `coarse=<token>/data_0.parquet` per cell).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs SEDONA_OSM_PBF pointing at a .osm.pbf file, and SEDONA_OSM_OUT"]
+async fn ways_written_to_cell_files() {
+    let path = std::env::var("SEDONA_OSM_PBF").expect("SEDONA_OSM_PBF");
+    let out = std::path::PathBuf::from(std::env::var("SEDONA_OSM_OUT").expect("SEDONA_OSM_OUT"));
+    let start = Instant::now();
+    let ctx = SedonaContext::new_local_interactive().await.unwrap();
+    let plan = way_cells_plan(&ctx.ctx, &path).await.unwrap();
+    let (files, rows) = write_cells(plan, &ctx.ctx, &out).await.unwrap();
+    println!(
+        "{rows} rows in {files} cell files under {}, {:.1} s",
+        out.display(),
+        start.elapsed().as_secs_f64()
+    );
 }

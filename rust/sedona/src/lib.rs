@@ -22,6 +22,7 @@ mod exec;
 pub mod memory_pool;
 pub mod native_library;
 mod object_storage;
+pub mod osm_cells;
 pub mod osm_lines;
 pub mod osm_provider;
 pub use object_storage::is_object_store_option;
