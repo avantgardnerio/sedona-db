@@ -27,6 +27,7 @@ pub use object_storage::is_object_store_option;
 pub mod pool_type;
 pub mod projected_reader;
 pub mod random_geometry_provider;
+pub mod range_repartition;
 mod read;
 pub mod record_batch_reader_provider;
 pub mod show;

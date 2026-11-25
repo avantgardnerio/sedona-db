@@ -102,6 +102,37 @@ impl OsmTableFunction {
     }
 }
 
+/// The node ids where `sd_osm_nodes(path)`'s partitions after the first begin.
+/// The node blobs of a sorted file are in id order, so partition `p` holds ids
+/// in `[cuts[p-1], cuts[p])`: these are the cuts that range-partition anything
+/// keyed by node id the same way. One blob decode per partition.
+pub fn node_partition_cuts(path: &str) -> Result<Vec<i64>> {
+    let index = BlobIndex::build(path)?;
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut reader = BlobReader::seekable_from_path(path).map_err(external)?;
+    let mut cuts = Vec::new();
+    for blobs in split(&index, Table::Nodes.blobs(&index), cores)
+        .iter()
+        .skip(1)
+    {
+        let block = read_block(&mut reader, index.offsets[blobs.start])?;
+        let first = block
+            .groups()
+            .flat_map(|group| group.dense_nodes().map(|node| node.id()).take(1))
+            .chain(
+                block
+                    .groups()
+                    .flat_map(|group| group.nodes().map(|node| node.id())),
+            )
+            .next();
+        match first {
+            Some(id) => cuts.push(id),
+            None => return plan_err!("node blob {} holds no nodes", blobs.start),
+        }
+    }
+    Ok(cuts)
+}
+
 impl TableFunctionImpl for OsmTableFunction {
     fn call(&self, exprs: &[Expr]) -> Result<Arc<dyn TableProvider>> {
         let name = self.table.function_name();

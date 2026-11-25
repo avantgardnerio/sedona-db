@@ -74,6 +74,7 @@ datafusion-physical-plan = { workspace = true }
 datafusion-session = { workspace = true }
 dirs = { workspace = true }
 futures = { workspace = true }
+tokio-stream = { workspace = true }
 geo-traits = { workspace = true }
 geo-types = { workspace = true }
 object_store = { workspace = true }
