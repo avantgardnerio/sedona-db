@@ -48,7 +48,8 @@ use datafusion::catalog::{Session, TableFunctionImpl, TableProvider};
 use datafusion::common::Result;
 use datafusion::datasource::TableType;
 use datafusion::execution::context::TaskContext;
-use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalSortExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -215,8 +216,15 @@ struct OsmScanExec {
 impl OsmScanExec {
     fn new(table: &OsmTable, projection: Vec<usize>) -> Result<Self> {
         let schema = Arc::new(table.table.schema().project(&projection)?);
+        // A sorted file's blobs are in id order, and so are the elements in
+        // each: every partition comes out sorted by id.
+        let mut equivalence = EquivalenceProperties::new(schema.clone());
+        if let Some(id) = projection.iter().position(|&column| column == 0) {
+            let id = Arc::new(Column::new("id", id));
+            equivalence.add_ordering([PhysicalSortExpr::new_default(id)]);
+        }
         let properties = PlanProperties::new(
-            EquivalenceProperties::new(schema.clone()),
+            equivalence,
             Partitioning::UnknownPartitioning(table.partitions.len()),
             EmissionType::Incremental,
             Boundedness::Bounded,
