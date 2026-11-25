@@ -31,8 +31,13 @@
 use std::{fmt::Debug, ops::Range, sync::Arc, time::Instant};
 
 use arrow_array::builder::{Int64Builder, ListBuilder};
-use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_array::types::Int32Type;
+use arrow_array::{
+    ArrayRef, DictionaryArray, Float64Array, Int64Array, MapArray, RecordBatch, StringArray,
+    StructArray,
+};
+use arrow_buffer::OffsetBuffer;
+use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::catalog::streaming::StreamingTable;
 use datafusion::catalog::{TableFunctionImpl, TableProvider};
 use datafusion::common::Result;
@@ -146,6 +151,7 @@ impl Table {
                     DataType::List(Arc::new(Field::new_list_field(DataType::Int64, true))),
                     false,
                 ),
+                Field::new("tags", DataType::Map(tag_entries_field(), false), false),
             ],
         };
         Arc::new(Schema::new(fields))
@@ -374,16 +380,85 @@ fn node_columns(block: &PrimitiveBlock) -> Vec<ArrayRef> {
 fn way_columns(block: &PrimitiveBlock) -> Vec<ArrayRef> {
     let mut ids = Vec::new();
     let mut refs = ListBuilder::new(Int64Builder::new());
-    block.for_each_element(|element| {
-        if let Element::Way(way) = element {
-            ids.push(way.id());
-            for node in way.refs() {
-                refs.values().append_value(node);
-            }
-            refs.append(true);
+    let mut tags = Tags::default();
+    let mut strings = None;
+    for way in block.groups().flat_map(|group| group.ways()) {
+        ids.push(way.id());
+        for node in way.refs() {
+            refs.values().append_value(node);
         }
-    });
-    vec![Arc::new(Int64Array::from(ids)), Arc::new(refs.finish())]
+        refs.append(true);
+        tags.append(way.raw_tags());
+        strings.get_or_insert_with(|| string_dictionary(way.raw_stringtable()));
+    }
+    vec![
+        Arc::new(Int64Array::from(ids)),
+        Arc::new(refs.finish()),
+        tags.finish(strings.unwrap_or_else(|| string_dictionary(&[]))),
+    ]
+}
+
+/// A block's string table as the dictionary of its tag maps. Strings are UTF-8 by
+/// convention, not by guarantee.
+fn string_dictionary(strings: &[Vec<u8>]) -> ArrayRef {
+    Arc::new(StringArray::from_iter_values(
+        strings.iter().map(|s| String::from_utf8_lossy(s)),
+    ))
+}
+
+/// A tag map's key/value struct: both sides index the block's string table.
+fn tag_entries_field() -> FieldRef {
+    let strings = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+    Arc::new(Field::new(
+        "entries",
+        DataType::Struct(Fields::from(vec![
+            Field::new("key", strings.clone(), false),
+            Field::new("value", strings, true),
+        ])),
+        false,
+    ))
+}
+
+/// One block's tags as a `Map` of dictionary-encoded strings. The PBF's own string
+/// table indexes are kept as the dictionary keys, so no string is copied per element;
+/// the block's string table, decoded once, is the dictionary of every key and value.
+#[derive(Default)]
+struct Tags {
+    offsets: Vec<i32>,
+    keys: Vec<i32>,
+    values: Vec<i32>,
+}
+
+impl Tags {
+    fn append(&mut self, tags: impl Iterator<Item = (u32, u32)>) {
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
+        for (key, value) in tags {
+            self.keys.push(key as i32);
+            self.values.push(value as i32);
+        }
+        self.offsets.push(self.keys.len() as i32);
+    }
+
+    fn finish(mut self, dictionary: ArrayRef) -> ArrayRef {
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
+        let keys = DictionaryArray::<Int32Type>::new(self.keys.into(), dictionary.clone());
+        let values = DictionaryArray::<Int32Type>::new(self.values.into(), dictionary);
+        let DataType::Struct(fields) = tag_entries_field().data_type().clone() else {
+            unreachable!("tag entries are a struct")
+        };
+        let entries = StructArray::new(fields, vec![Arc::new(keys), Arc::new(values)], None);
+        Arc::new(MapArray::new(
+            tag_entries_field(),
+            OffsetBuffer::new(self.offsets.into()),
+            entries,
+            None,
+            false,
+        ))
+    }
 }
 
 fn external(e: osmpbf::Error) -> DataFusionError {
