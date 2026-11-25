@@ -25,6 +25,11 @@
 //! into one contiguous run per core, balanced by compressed bytes, and each run is a
 //! partition emitting one batch per blob. A table never reads another table's blobs.
 //!
+//! Only the projected columns are built: a query that doesn't select `refs` never
+//! collects node ids, one that doesn't select `tags` never decodes a string table,
+//! and `count(*)` only counts. The scan records `output_rows` and `elapsed_compute`
+//! per partition for `EXPLAIN ANALYZE`.
+//!
 //! Sizes go to the `log` crate at info level (`RUST_LOG=sedona::osm_provider=info`):
 //! the index, each partition's share, and per partition its rows, batches and
 //! largest batch in memory.
@@ -33,19 +38,26 @@ use std::{fmt::Debug, ops::Range, sync::Arc, time::Instant};
 use arrow_array::builder::{Int64Builder, ListBuilder};
 use arrow_array::types::Int32Type;
 use arrow_array::{
-    ArrayRef, DictionaryArray, Float64Array, Int64Array, MapArray, RecordBatch, StringArray,
-    StructArray,
+    ArrayRef, DictionaryArray, Float64Array, Int64Array, MapArray, RecordBatch, RecordBatchOptions,
+    StringArray, StructArray,
 };
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
-use datafusion::catalog::streaming::StreamingTable;
-use datafusion::catalog::{TableFunctionImpl, TableProvider};
+use async_trait::async_trait;
+use datafusion::catalog::{Session, TableFunctionImpl, TableProvider};
 use datafusion::common::Result;
+use datafusion::datasource::TableType;
 use datafusion::execution::context::TaskContext;
+use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::streaming::PartitionStream;
-use datafusion::physical_plan::SendableRecordBatchStream;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PhysicalExpr, PlanProperties,
+    SendableRecordBatchStream,
+};
 use datafusion::prelude::Expr;
+use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{plan_err, DataFusionError, ScalarValue};
 use log::info;
 use osmpbf::{BlobReader, BlobType, ByteOffset, PrimitiveBlock};
@@ -102,30 +114,174 @@ impl TableFunctionImpl for OsmTableFunction {
         };
         let index = Arc::new(BlobIndex::build(&path)?);
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let partitions = split(&index, self.table.blobs(&index), cores);
+        for (partition, blobs) in partitions.iter().enumerate() {
+            info!(
+                "osm {name} partition {partition}: blobs {}..{} ({}), {:.1} MB compressed",
+                blobs.start,
+                blobs.end,
+                blobs.len(),
+                index.bytes(blobs.clone()) as f64 / MB
+            );
+        }
+        Ok(Arc::new(OsmTable {
+            path,
+            table: self.table,
+            index,
+            partitions,
+        }))
+    }
+}
+
+/// One of a file's tables, with its blobs already split into partitions.
+#[derive(Debug)]
+struct OsmTable {
+    path: String,
+    table: Table,
+    index: Arc<BlobIndex>,
+    partitions: Vec<Range<usize>>,
+}
+
+#[async_trait]
+impl TableProvider for OsmTable {
+    fn schema(&self) -> SchemaRef {
+        self.table.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::View
+    }
+
+    async fn scan(
+        &self,
+        _state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        _filters: &[Expr],
+        _limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let schema = self.table.schema();
-        let partitions: Vec<Arc<dyn PartitionStream>> =
-            split(&index, self.table.blobs(&index), cores)
-                .into_iter()
-                .enumerate()
-                .map(|(partition, blobs)| {
-                    info!(
-                        "osm {name} partition {partition}: blobs {}..{} ({}), {:.1} MB compressed",
-                        blobs.start,
-                        blobs.end,
-                        blobs.len(),
-                        index.bytes(blobs.clone()) as f64 / MB
-                    );
-                    Arc::new(OsmPartition {
-                        path: path.clone(),
-                        table: self.table,
-                        schema: schema.clone(),
-                        index: index.clone(),
-                        partition,
-                        blobs,
-                    }) as Arc<dyn PartitionStream>
-                })
-                .collect();
-        Ok(Arc::new(StreamingTable::try_new(schema, partitions)?))
+        let projection = projection
+            .cloned()
+            .unwrap_or_else(|| (0..schema.fields().len()).collect());
+        Ok(Arc::new(OsmScanExec::new(self, projection)?))
+    }
+}
+
+/// Reads one table's partitions, building only the projected columns.
+#[derive(Debug)]
+struct OsmScanExec {
+    path: String,
+    table: Table,
+    index: Arc<BlobIndex>,
+    partitions: Vec<Range<usize>>,
+    /// The table's columns this scan outputs, in output order.
+    projection: Vec<usize>,
+    schema: SchemaRef,
+    properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
+}
+
+impl OsmScanExec {
+    fn new(table: &OsmTable, projection: Vec<usize>) -> Result<Self> {
+        let schema = Arc::new(table.table.schema().project(&projection)?);
+        let properties = PlanProperties::new(
+            EquivalenceProperties::new(schema.clone()),
+            Partitioning::UnknownPartitioning(table.partitions.len()),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        );
+        Ok(Self {
+            path: table.path.clone(),
+            table: table.table,
+            index: table.index.clone(),
+            partitions: table.partitions.clone(),
+            projection,
+            schema,
+            properties: Arc::new(properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+        })
+    }
+}
+
+impl DisplayAs for OsmScanExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let columns: Vec<_> = self.schema.fields().iter().map(|f| f.name()).collect();
+        write!(
+            f,
+            "OsmScanExec: {}('{}'), partitions={}, projection={columns:?}",
+            self.table.function_name(),
+            self.path,
+            self.partitions.len()
+        )
+    }
+}
+
+impl ExecutionPlan for OsmScanExec {
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn name(&self) -> &str {
+        "OsmScanExec"
+    }
+
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        Vec::new()
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let Some(blobs) = self.partitions.get(partition) else {
+            return plan_err!("OsmScanExec has no partition {partition}");
+        };
+        let mut want = vec![false; self.table.schema().fields().len()];
+        for &column in &self.projection {
+            want[column] = true;
+        }
+        let batches = Batches {
+            reader: BlobReader::seekable_from_path(&self.path).map_err(external)?,
+            table: self.table,
+            want,
+            projection: self.projection.clone(),
+            schema: self.schema.clone(),
+            index: self.index.clone(),
+            partition,
+            blobs: blobs.clone(),
+            metrics: BaselineMetrics::new(&self.metrics, partition),
+            batches: 0,
+            largest: 0,
+            start: Instant::now(),
+        };
+        // Decoding blocks the task; each partition is its own task, so the cores stay busy.
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema.clone(),
+            futures::stream::iter(batches),
+        )))
     }
 }
 
@@ -165,11 +321,12 @@ impl Table {
         }
     }
 
-    /// The rows of this table in one decoded block, as columns.
-    fn columns(self, block: &PrimitiveBlock) -> Vec<ArrayRef> {
+    /// The rows of this table in one decoded block: their count, and the columns
+    /// `want` asks for (by the table's column order), `None` for the rest.
+    fn columns(self, block: &PrimitiveBlock, want: &[bool]) -> (usize, Vec<Option<ArrayRef>>) {
         match self {
-            Table::Nodes => node_columns(block),
-            Table::Ways => way_columns(block),
+            Table::Nodes => node_columns(block, want),
+            Table::Ways => way_columns(block, want),
         }
     }
 }
@@ -263,55 +420,18 @@ fn split(index: &BlobIndex, blobs: Range<usize>, parts: usize) -> Vec<Range<usiz
     runs
 }
 
-#[derive(Debug)]
-struct OsmPartition {
-    path: String,
-    table: Table,
-    schema: SchemaRef,
-    index: Arc<BlobIndex>,
-    partition: usize,
-    blobs: Range<usize>,
-}
-
-impl PartitionStream for OsmPartition {
-    fn schema(&self) -> &SchemaRef {
-        &self.schema
-    }
-
-    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let batches: Box<dyn Iterator<Item = Result<RecordBatch>> + Send> =
-            match BlobReader::seekable_from_path(&self.path) {
-                Ok(reader) => Box::new(Batches {
-                    reader,
-                    table: self.table,
-                    schema: self.schema.clone(),
-                    index: self.index.clone(),
-                    partition: self.partition,
-                    blobs: self.blobs.clone(),
-                    rows: 0,
-                    batches: 0,
-                    largest: 0,
-                    start: Instant::now(),
-                }),
-                Err(e) => Box::new(std::iter::once(Err(external(e)))),
-            };
-        // Decoding blocks the task; each partition is its own task, so the cores stay busy.
-        Box::pin(RecordBatchStreamAdapter::new(
-            self.schema.clone(),
-            futures::stream::iter(batches),
-        ))
-    }
-}
-
 /// One partition's blobs, decoded one at a time into batches.
 struct Batches {
     reader: Reader,
     table: Table,
+    /// Which of the table's columns to build, by the table's column order.
+    want: Vec<bool>,
+    projection: Vec<usize>,
     schema: SchemaRef,
     index: Arc<BlobIndex>,
     partition: usize,
     blobs: Range<usize>,
-    rows: usize,
+    metrics: BaselineMetrics,
     batches: usize,
     largest: usize,
     start: Instant,
@@ -322,29 +442,46 @@ impl Iterator for Batches {
 
     fn next(&mut self) -> Option<Self::Item> {
         let Some(blob) = self.blobs.next() else {
+            self.metrics.done();
             info!(
                 "osm {} partition {} done: {} rows in {} batches, largest batch {:.1} MB, {} ms",
                 self.table.function_name(),
                 self.partition,
-                self.rows,
+                self.metrics.output_rows().value(),
                 self.batches,
                 self.largest as f64 / MB,
                 self.start.elapsed().as_millis()
             );
             return None;
         };
-        let batch = read_block(&mut self.reader, self.index.offsets[blob]).and_then(|block| {
-            Ok(RecordBatch::try_new(
-                self.schema.clone(),
-                self.table.columns(&block),
-            )?)
-        });
+        let elapsed = self.metrics.elapsed_compute().clone();
+        let timer = elapsed.timer();
+        let batch = self.batch(blob);
+        timer.done();
         if let Ok(batch) = &batch {
-            self.rows += batch.num_rows();
+            self.metrics.record_output(batch.num_rows());
             self.batches += 1;
             self.largest = self.largest.max(batch.get_array_memory_size());
         }
         Some(batch)
+    }
+}
+
+impl Batches {
+    fn batch(&mut self, blob: usize) -> Result<RecordBatch> {
+        let block = read_block(&mut self.reader, self.index.offsets[blob])?;
+        let (rows, mut columns) = self.table.columns(&block, &self.want);
+        let columns = self
+            .projection
+            .iter()
+            .map(|&column| columns[column].take().expect("projected column was built"))
+            .collect();
+        let options = RecordBatchOptions::new().with_row_count(Some(rows));
+        Ok(RecordBatch::try_new_with_options(
+            self.schema.clone(),
+            columns,
+            &options,
+        )?)
     }
 }
 
@@ -356,49 +493,80 @@ fn read_block(reader: &mut Reader, offset: u64) -> Result<PrimitiveBlock> {
         .map_err(external)
 }
 
-fn node_columns(block: &PrimitiveBlock) -> Vec<ArrayRef> {
+/// Node columns: 0 id, 1 lat, 2 lon, 3 tags.
+fn node_columns(block: &PrimitiveBlock, want: &[bool]) -> (usize, Vec<Option<ArrayRef>>) {
+    let mut rows = 0;
     let (mut ids, mut lats, mut lons) = (Vec::new(), Vec::new(), Vec::new());
     let mut tags = Tags::default();
     for group in block.groups() {
         // Sorted files write nodes as DenseNodes; plain nodes are allowed too.
         for node in group.dense_nodes() {
-            ids.push(node.id());
-            lats.push(node.lat());
-            lons.push(node.lon());
-            tags.append(node.raw_tags());
+            rows += 1;
+            if want[0] {
+                ids.push(node.id());
+            }
+            if want[1] {
+                lats.push(node.lat());
+            }
+            if want[2] {
+                lons.push(node.lon());
+            }
+            if want[3] {
+                tags.append(node.raw_tags());
+            }
         }
         for node in group.nodes() {
-            ids.push(node.id());
-            lats.push(node.lat());
-            lons.push(node.lon());
-            tags.append(node.raw_tags().map(|(k, v)| (k as i32, v as i32)));
+            rows += 1;
+            if want[0] {
+                ids.push(node.id());
+            }
+            if want[1] {
+                lats.push(node.lat());
+            }
+            if want[2] {
+                lons.push(node.lon());
+            }
+            if want[3] {
+                tags.append(node.raw_tags().map(|(k, v)| (k as i32, v as i32)));
+            }
         }
     }
-    vec![
-        Arc::new(Int64Array::from(ids)),
-        Arc::new(Float64Array::from(lats)),
-        Arc::new(Float64Array::from(lons)),
-        tags.finish(string_dictionary(block.raw_stringtable())),
-    ]
+    let columns = vec![
+        want[0].then(|| Arc::new(Int64Array::from(ids)) as ArrayRef),
+        want[1].then(|| Arc::new(Float64Array::from(lats)) as ArrayRef),
+        want[2].then(|| Arc::new(Float64Array::from(lons)) as ArrayRef),
+        want[3].then(|| tags.finish(string_dictionary(block.raw_stringtable()))),
+    ];
+    (rows, columns)
 }
 
-fn way_columns(block: &PrimitiveBlock) -> Vec<ArrayRef> {
+/// Way columns: 0 id, 1 refs, 2 tags.
+fn way_columns(block: &PrimitiveBlock, want: &[bool]) -> (usize, Vec<Option<ArrayRef>>) {
+    let mut rows = 0;
     let mut ids = Vec::new();
     let mut refs = ListBuilder::new(Int64Builder::new());
     let mut tags = Tags::default();
     for way in block.groups().flat_map(|group| group.ways()) {
-        ids.push(way.id());
-        for node in way.refs() {
-            refs.values().append_value(node);
+        rows += 1;
+        if want[0] {
+            ids.push(way.id());
         }
-        refs.append(true);
-        tags.append(way.raw_tags().map(|(k, v)| (k as i32, v as i32)));
+        if want[1] {
+            for node in way.refs() {
+                refs.values().append_value(node);
+            }
+            refs.append(true);
+        }
+        if want[2] {
+            tags.append(way.raw_tags().map(|(k, v)| (k as i32, v as i32)));
+        }
     }
-    vec![
-        Arc::new(Int64Array::from(ids)),
-        Arc::new(refs.finish()),
-        tags.finish(string_dictionary(block.raw_stringtable())),
-    ]
+    let columns = vec![
+        want[0].then(|| Arc::new(Int64Array::from(ids)) as ArrayRef),
+        want[1].then(|| Arc::new(refs.finish()) as ArrayRef),
+        want[2].then(|| tags.finish(string_dictionary(block.raw_stringtable()))),
+    ];
+    (rows, columns)
 }
 
 /// A block's string table as the dictionary of its tag maps. Strings are UTF-8 by

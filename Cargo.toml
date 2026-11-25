@@ -61,6 +61,13 @@ resolver = "2"
 codegen-units = 1
 lto = true
 
+[profile.release-nonlto]
+# Optimized like release, but codegen and linking stay parallel, so a rebuild for a
+# benchmark takes seconds rather than minutes. Same name as DataFusion's profile.
+inherits = "release"
+codegen-units = 16
+lto = false
+
 [workspace.package]
 version = "0.6.0"
 authors = ["Apache Sedona <dev@sedona.apache.org>"]
