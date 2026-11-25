@@ -26,6 +26,8 @@ use std::time::Instant;
 use arrow_array::{cast::AsArray, types::Int64Type};
 use arrow_schema::SortOptions;
 use datafusion::common::{JoinType, NullEquality, ScalarValue};
+use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_expr::expressions::col;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::joins::SortMergeJoinExec;
@@ -301,14 +303,15 @@ async fn ways_written_to_cell_files() {
 /// End to end, raw: every way with its node ids and coordinates, and every
 /// tagged node, in level-6 S2 cell files under `SEDONA_OSM_OUT`
 /// (`coarse=<token>/ways.parquet` and `nodes.parquet`), for consumers that
-/// build from OSM elements.
+/// build from OSM elements. Bounded by `SEDONA_MEMORY_LIMIT_GB`, spilling to
+/// `SEDONA_SPILL_DIR`, if set (see [`spilling_context`]).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs SEDONA_OSM_PBF pointing at a .osm.pbf file, and SEDONA_OSM_OUT"]
 async fn raw_osm_written_to_cell_files() {
     let path = std::env::var("SEDONA_OSM_PBF").expect("SEDONA_OSM_PBF");
     let out = std::path::PathBuf::from(std::env::var("SEDONA_OSM_OUT").expect("SEDONA_OSM_OUT"));
     let start = Instant::now();
-    let ctx = SedonaContext::new_local_interactive().await.unwrap();
+    let ctx = spilling_context().await;
     let plan = raw_way_cells_plan(&ctx.ctx, &path).await.unwrap();
     let (files, rows) = write_cells(plan, &ctx.ctx, &out, "ways.parquet")
         .await
@@ -326,4 +329,25 @@ async fn raw_osm_written_to_cell_files() {
         out.display(),
         start.elapsed().as_secs_f64()
     );
+}
+
+/// A context whose sorts spill instead of holding everything in memory: with
+/// `SEDONA_MEMORY_LIMIT_GB` set, a fair spill pool of that size, spilling under
+/// `SEDONA_SPILL_DIR`, which a limit requires: the system temp dir, the
+/// default, may be a tmpfs, where spilling only moves the memory. Without the
+/// limit the pool is unbounded and nothing ever spills.
+async fn spilling_context() -> SedonaContext {
+    let mut runtime = RuntimeEnvBuilder::new();
+    if let Ok(gb) = std::env::var("SEDONA_MEMORY_LIMIT_GB") {
+        let bytes = gb.parse::<usize>().expect("SEDONA_MEMORY_LIMIT_GB") << 30;
+        let dir = std::env::var("SEDONA_SPILL_DIR")
+            .expect("SEDONA_MEMORY_LIMIT_GB needs SEDONA_SPILL_DIR, a directory on disk");
+        std::fs::create_dir_all(&dir).unwrap();
+        runtime = runtime
+            .with_memory_pool(Arc::new(FairSpillPool::new(bytes)))
+            .with_temp_file_path(dir);
+    }
+    SedonaContext::new_local_interactive_with_runtime_env(runtime.build_arc().unwrap())
+        .await
+        .unwrap()
 }
