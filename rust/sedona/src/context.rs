@@ -467,6 +467,10 @@ impl SedonaContext {
             "sd_random_geometry",
             Arc::new(RandomGeometryFunction::default()),
         );
+        out.ctx.register_udtf(
+            "sd_osm_nodes",
+            Arc::new(crate::osm_provider::OsmNodesFunction::default()),
+        );
 
         out.register_function_set(sedona_raster_gdal::register::default_function_set());
 
