@@ -25,11 +25,13 @@
 //! the way scan reads refs and tags together.
 //!
 //! The array is allocated in chunks as ids arrive, so an extract only pays for
-//! the id ranges it has. A ref to a node the file doesn't have is dropped, and
+//! the id ranges it has, and every chunk is reserved from the session's memory
+//! pool, so the pool's limit covers it: it can't spill, so the build fails if
+//! the pool can't hold it, and sorts after it spill within what's left. A ref to a node the file doesn't have is dropped, and
 //! a way left with no nodes is dropped, as the inner joins did.
 use std::fmt::{self, Formatter};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use arrow_array::builder::{Float64Builder, Int64Builder, ListBuilder};
@@ -41,6 +43,7 @@ use datafusion::arrow::compute::filter;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{internal_err, DataFusionError, Result};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalSortExpr};
@@ -213,7 +216,7 @@ async fn build_locations(
     ctx: Arc<TaskContext>,
 ) -> Result<Arc<Locations>> {
     let start = Instant::now();
-    let locations = Arc::new(Locations::new());
+    let locations = Arc::new(Locations::try_new(ctx.memory_pool())?);
     let tasks: Vec<_> = (0..nodes.output_partitioning().partition_count())
         .map(|partition| {
             let (nodes, ctx, locations) = (nodes.clone(), ctx.clone(), locations.clone());
@@ -289,6 +292,8 @@ fn look_up(batch: &RecordBatch, locations: &Locations, schema: &SchemaRef) -> Re
 /// 1e-7 degrees, so they come back as the same f64s the scan produced.
 struct Locations {
     chunks: Vec<OnceLock<Box<[AtomicU64]>>>,
+    /// The chunk table and every chunk allocated, from the memory pool.
+    reservation: Mutex<MemoryReservation>,
 }
 
 impl fmt::Debug for Locations {
@@ -298,12 +303,16 @@ impl fmt::Debug for Locations {
 }
 
 impl Locations {
-    fn new() -> Self {
-        Self {
-            chunks: (0..MAX_NODE_ID >> CHUNK_BITS)
-                .map(|_| OnceLock::new())
-                .collect(),
-        }
+    fn try_new(pool: &Arc<dyn MemoryPool>) -> Result<Self> {
+        let chunks: Vec<_> = (0..MAX_NODE_ID >> CHUNK_BITS)
+            .map(|_| OnceLock::new())
+            .collect();
+        let reservation = MemoryConsumer::new("WayNodesExec node locations").register(pool);
+        reservation.try_grow(chunks.len() * size_of::<OnceLock<Box<[AtomicU64]>>>())?;
+        Ok(Self {
+            chunks,
+            reservation: Mutex::new(reservation),
+        })
     }
 
     /// Stores a batch of `(id, lat, lon)`, returning how many nodes it had.
@@ -317,15 +326,23 @@ impl Locations {
             .column(NODE_LON)
             .as_primitive::<Float64Type>()
             .values();
+        let mut allocated = 0;
         for ((&id, &lat), &lon) in ids.iter().zip(lats.iter()).zip(lons.iter()) {
             let Some((chunk, slot)) = split(id) else {
                 return internal_err!("node id {id} is outside 0..{MAX_NODE_ID}");
             };
             let units = |degrees: f64| (degrees * 1e7).round() as i64;
             let packed = (((units(lat) + (1 << 30)) as u64) << 32) | (units(lon) as u32 as u64);
-            self.chunks[chunk]
-                .get_or_init(|| (0..1 << CHUNK_BITS).map(|_| AtomicU64::new(0)).collect())[slot]
+            self.chunks[chunk].get_or_init(|| {
+                allocated += 1;
+                (0..1 << CHUNK_BITS).map(|_| AtomicU64::new(0)).collect()
+            })[slot]
                 .store(packed, Ordering::Relaxed);
+        }
+        // Accounted after the batch: at most a batch's chunks over the limit.
+        if allocated > 0 {
+            let bytes = (allocated * size_of::<AtomicU64>()) << CHUNK_BITS;
+            self.reservation.lock().unwrap().try_grow(bytes)?;
         }
         Ok(ids.len() as u64)
     }
