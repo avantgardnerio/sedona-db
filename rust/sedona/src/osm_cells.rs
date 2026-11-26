@@ -35,8 +35,6 @@
 //! osmium + DuckDB splitter's: `cell`, `id` (`w…` for lines, `a…` for areas),
 //! `bbox`, `tags` as JSON, and `geom` as WKB.
 use std::fmt::{self, Formatter};
-use std::fs::{self, File};
-use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -47,8 +45,9 @@ use arrow_array::{Array, ArrayRef, Float64Array, MapArray, RecordBatch, StringAr
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, SortOptions};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{internal_err, JoinType, NullEquality, Result, ScalarValue};
+use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::TaskContext;
-use datafusion::parquet::arrow::ArrowWriter;
+use datafusion::parquet::arrow::AsyncArrowWriter;
 use datafusion::parquet::basic::{Compression, ZstdLevel};
 use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::physical_expr::expressions::col;
@@ -64,13 +63,18 @@ use datafusion::physical_plan::{
 };
 use datafusion::prelude::SessionContext;
 use futures::StreamExt;
+use object_store::buffered::BufWriter;
+use object_store::path::Path as ObjectPath;
+use object_store::ObjectStore;
 use s2::cellid::CellID;
 use s2::latlng::LatLng;
 use s2::rect::Rect;
 use s2::region::RegionCoverer;
 
+use crate::object_storage::ensure_object_store_registered;
 use crate::osm_lines::WayLinesExec;
 use crate::osm_provider::{node_partition_cuts, way_partition_cuts};
+use crate::osm_way_nodes::WayNodesExec;
 use crate::range_repartition::OrderedRangeRepartitionExec;
 
 /// The S2 level of the output files' cells (~140 km).
@@ -109,19 +113,25 @@ pub async fn way_cells_plan(ctx: &SessionContext, path: &str) -> Result<Arc<dyn 
 }
 
 /// Writes each output partition of `plan` (from one of the `*_cells_plan`s) to
-/// one Parquet file per level-6 cell, `dir/coarse=<token>/<file_name>`. Returns
-/// the files and rows written.
+/// one Parquet file per level-6 cell, `<dest>/coarse=<token>/<file_name>`.
+/// `dest` is a local directory or an object store URL such as
+/// `s3://bucket/prefix`, written with the usual credentials (`AWS_PROFILE`, an
+/// instance's role, ...), each file as its own upload. Returns the files and
+/// rows written.
 pub async fn write_cells(
     plan: Arc<dyn ExecutionPlan>,
     ctx: &SessionContext,
-    dir: &Path,
+    dest: &str,
     file_name: &str,
 ) -> Result<(usize, usize)> {
+    ensure_object_store_registered(&mut ctx.state(), dest).await?;
+    let url = ListingTableUrl::parse(dest)?;
+    let store = ctx.runtime_env().object_store(&url)?;
     let streams = execute_stream_partitioned(plan, ctx.task_ctx())?;
     let writers = streams.into_iter().map(|stream| {
-        let dir = dir.to_path_buf();
+        let (store, prefix) = (store.clone(), url.prefix().clone());
         let file_name = file_name.to_string();
-        tokio::spawn(async move { write_partition(stream, &dir, &file_name).await })
+        tokio::spawn(async move { write_partition(stream, store, &prefix, &file_name).await })
     });
     let (mut files, mut rows) = (0, 0);
     for written in futures::future::join_all(writers).await {
@@ -206,6 +216,26 @@ pub async fn raw_way_cells_plan(
         .await?;
     let joined = merge_join(ways, tags, "way", "id")?;
     let ways = project(joined, &["way", "refs", "lons", "lats", "tags"])?;
+    let rows: Arc<dyn ExecutionPlan> = Arc::new(BatchMapExec::try_new(
+        "RawWayRows",
+        ways,
+        raw_way_rows_schema(),
+        raw_way_rows,
+    )?);
+    route_by_cell(rows)
+}
+
+/// [`raw_way_cells_plan`] with each way's nodes looked up by id in one array
+/// of every node's location ([`WayNodesExec`]) instead of sorted, joined and
+/// sorted back: no sorts or joins before the one by cell.
+pub async fn raw_way_cells_plan_dense(
+    ctx: &SessionContext,
+    path: &str,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let scan = |sql: String| async move { ctx.sql(&sql).await?.create_physical_plan().await };
+    let ways = scan(format!("SELECT id, refs, tags FROM sd_osm_ways('{path}')")).await?;
+    let nodes = scan(format!("SELECT id, lat, lon FROM sd_osm_nodes('{path}')")).await?;
+    let ways: Arc<dyn ExecutionPlan> = Arc::new(WayNodesExec::try_new(ways, nodes)?);
     let rows: Arc<dyn ExecutionPlan> = Arc::new(BatchMapExec::try_new(
         "RawWayRows",
         ways,
@@ -925,7 +955,8 @@ pub fn written() -> (usize, usize) {
 /// at each new coarse cell. The `coarse` column becomes the folder name.
 async fn write_partition(
     mut stream: SendableRecordBatchStream,
-    dir: &Path,
+    store: Arc<dyn ObjectStore>,
+    prefix: &ObjectPath,
     file_name: &str,
 ) -> Result<(usize, usize)> {
     let file_schema = Arc::new(Schema::new(stream.schema().fields()[1..].to_vec()));
@@ -942,7 +973,7 @@ async fn write_partition(
     }
     let props = props.build();
     let (mut files, mut rows) = (0, 0);
-    let mut current: Option<(u64, ArrowWriter<File>)> = None;
+    let mut current: Option<(u64, AsyncArrowWriter<BufWriter>)> = None;
     while let Some(batch) = stream.next().await {
         let batch = batch?;
         let coarse = batch
@@ -957,15 +988,17 @@ async fn write_partition(
             }
             if current.as_ref().map(|(c, _)| *c) != Some(cell) {
                 if let Some((_, writer)) = current.take() {
-                    writer.close()?;
+                    writer.close().await?;
                 }
                 let token = CellID(cell).to_token();
-                let folder = dir.join(format!("coarse={token}"));
-                fs::create_dir_all(&folder)?;
-                let file = File::create(folder.join(file_name))?;
+                let path = prefix
+                    .clone()
+                    .join(format!("coarse={token}").as_str())
+                    .join(file_name);
+                let file = BufWriter::new(store.clone(), path);
                 current = Some((
                     cell,
-                    ArrowWriter::try_new(file, file_schema.clone(), Some(props.clone()))?,
+                    AsyncArrowWriter::try_new(file, file_schema.clone(), Some(props.clone()))?,
                 ));
                 files += 1;
                 FILES_WRITTEN.fetch_add(1, Ordering::Relaxed);
@@ -973,14 +1006,16 @@ async fn write_partition(
             let slice = batch.slice(start, end - start);
             let columns = slice.columns()[1..].to_vec();
             let (_, writer) = current.as_mut().expect("writer just opened");
-            writer.write(&RecordBatch::try_new(file_schema.clone(), columns)?)?;
+            writer
+                .write(&RecordBatch::try_new(file_schema.clone(), columns)?)
+                .await?;
             rows += end - start;
             ROWS_WRITTEN.fetch_add(end - start, Ordering::Relaxed);
             start = end;
         }
     }
     if let Some((_, writer)) = current.take() {
-        writer.close()?;
+        writer.close().await?;
     }
     Ok((files, rows))
 }

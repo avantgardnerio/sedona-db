@@ -34,12 +34,13 @@ use datafusion::physical_plan::joins::SortMergeJoinExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{
-    execute_stream_partitioned, ExecutionPlan, ExecutionPlanProperties,
+    displayable, execute_stream_partitioned, ExecutionPlan, ExecutionPlanProperties,
 };
 use futures::StreamExt;
 use sedona::context::SedonaContext;
 use sedona::osm_cells::{
-    raw_node_cells_plan, raw_way_cells_plan, way_cells_plan, write_cells, written,
+    raw_node_cells_plan, raw_way_cells_plan, raw_way_cells_plan_dense, way_cells_plan, write_cells,
+    written,
 };
 use sedona::osm_lines::WayLinesExec;
 use sedona::osm_provider::{node_partition_cuts, scan_progress, way_partition_cuts};
@@ -288,7 +289,7 @@ async fn refs_by_node(ctx: &SedonaContext, path: &str) -> (Arc<dyn ExecutionPlan
 #[ignore = "needs SEDONA_OSM_PBF pointing at a .osm.pbf file, and SEDONA_OSM_OUT"]
 async fn ways_written_to_cell_files() {
     let path = std::env::var("SEDONA_OSM_PBF").expect("SEDONA_OSM_PBF");
-    let out = std::path::PathBuf::from(std::env::var("SEDONA_OSM_OUT").expect("SEDONA_OSM_OUT"));
+    let out = std::env::var("SEDONA_OSM_OUT").expect("SEDONA_OSM_OUT");
     let start = Instant::now();
     let ctx = SedonaContext::new_local_interactive().await.unwrap();
     let plan = way_cells_plan(&ctx.ctx, &path).await.unwrap();
@@ -296,8 +297,7 @@ async fn ways_written_to_cell_files() {
         .await
         .unwrap();
     println!(
-        "{rows} rows in {files} cell files under {}, {:.1} s",
-        out.display(),
+        "{rows} rows in {files} cell files under {out}, {:.1} s",
         start.elapsed().as_secs_f64()
     );
 }
@@ -311,11 +311,16 @@ async fn ways_written_to_cell_files() {
 #[ignore = "needs SEDONA_OSM_PBF pointing at a .osm.pbf file, and SEDONA_OSM_OUT"]
 async fn raw_osm_written_to_cell_files() {
     let path = std::env::var("SEDONA_OSM_PBF").expect("SEDONA_OSM_PBF");
-    let out = std::path::PathBuf::from(std::env::var("SEDONA_OSM_OUT").expect("SEDONA_OSM_OUT"));
+    let out = std::env::var("SEDONA_OSM_OUT").expect("SEDONA_OSM_OUT");
     let start = Instant::now();
     let ctx = spilling_context().await;
     let _reporter = report_progress(start);
-    let plan = raw_way_cells_plan(&ctx.ctx, &path).await.unwrap();
+    // SEDONA_WAY_NODES=dense looks way nodes up in an array instead of sorting.
+    let plan = match std::env::var("SEDONA_WAY_NODES").as_deref() {
+        Ok("dense") => raw_way_cells_plan_dense(&ctx.ctx, &path).await,
+        _ => raw_way_cells_plan(&ctx.ctx, &path).await,
+    }
+    .unwrap();
     let (files, rows) = write_cells(plan, &ctx.ctx, &out, "ways.parquet")
         .await
         .unwrap();
@@ -328,8 +333,7 @@ async fn raw_osm_written_to_cell_files() {
         .await
         .unwrap();
     println!(
-        "{rows} tagged nodes in {files} nodes files under {}, {:.1} s",
-        out.display(),
+        "{rows} tagged nodes in {files} nodes files under {out}, {:.1} s",
         start.elapsed().as_secs_f64()
     );
 }
@@ -420,4 +424,22 @@ async fn spilling_context() -> SedonaContext {
     SedonaContext::new_local_interactive_with_runtime_env(runtime.build_arc().unwrap())
         .await
         .unwrap()
+}
+
+/// Prints the physical plans of the raw pipeline (ways, then tagged nodes)
+/// without running them.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs SEDONA_OSM_PBF pointing at a .osm.pbf file"]
+async fn print_raw_plans() {
+    let path = std::env::var("SEDONA_OSM_PBF").expect("SEDONA_OSM_PBF");
+    let ctx = SedonaContext::new_local_interactive().await.unwrap();
+    for (name, plan) in [
+        ("ways", raw_way_cells_plan(&ctx.ctx, &path).await.unwrap()),
+        (
+            "tagged nodes",
+            raw_node_cells_plan(&ctx.ctx, &path).await.unwrap(),
+        ),
+    ] {
+        println!("== {name}\n{}", displayable(plan.as_ref()).indent(true));
+    }
 }

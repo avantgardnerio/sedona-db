@@ -25,6 +25,7 @@ mod object_storage;
 pub mod osm_cells;
 pub mod osm_lines;
 pub mod osm_provider;
+pub mod osm_way_nodes;
 pub use object_storage::is_object_store_option;
 pub mod pool_type;
 pub mod projected_reader;
