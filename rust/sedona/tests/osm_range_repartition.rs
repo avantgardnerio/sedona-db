@@ -310,6 +310,8 @@ async fn ways_written_to_cell_files() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs SEDONA_OSM_PBF pointing at a .osm.pbf file, and SEDONA_OSM_OUT"]
 async fn raw_osm_written_to_cell_files() {
+    // RUST_LOG=info shows the node array's size and the sketched cuts.
+    let _ = env_logger::try_init();
     let path = std::env::var("SEDONA_OSM_PBF").expect("SEDONA_OSM_PBF");
     let out = std::env::var("SEDONA_OSM_OUT").expect("SEDONA_OSM_OUT");
     let start = Instant::now();
@@ -421,9 +423,19 @@ async fn spilling_context() -> SedonaContext {
             .with_temp_file_path(dir)
             .with_max_temp_directory_size(spill_gb << 30);
     }
-    SedonaContext::new_local_interactive_with_runtime_env(runtime.build_arc().unwrap())
+    let ctx = SedonaContext::new_local_interactive_with_runtime_env(runtime.build_arc().unwrap())
         .await
-        .unwrap()
+        .unwrap();
+    // SEDONA_SPILL_COMPRESSION: uncompressed (the default), lz4_frame or zstd.
+    if let Ok(codec) = std::env::var("SEDONA_SPILL_COMPRESSION") {
+        ctx.ctx
+            .sql(&format!(
+                "SET datafusion.execution.spill_compression = '{codec}'"
+            ))
+            .await
+            .unwrap();
+    }
+    ctx
 }
 
 /// Prints the physical plans of the raw pipeline (ways, then tagged nodes)

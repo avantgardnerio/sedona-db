@@ -35,10 +35,12 @@
 //!    sub-streams targeting it, so the output stream is sorted.
 //! ```
 //!
-//! Unlike Ballista's version, the cuts are given to the constructor rather than
-//! discovered at runtime from a sketch: where the data's layout already fixes
-//! them (an OSM file's node partitions are id ranges), there is nothing to
-//! sample.
+//! The cuts are either given to the constructor, where the data's layout
+//! already fixes them (an OSM file's node partitions are id ranges), or, as in
+//! Ballista, discovered at runtime from a sketch of the routing key
+//! ([`crate::range_sketch`]): each scatter task takes its first sorted batch,
+//! which means its own partition's input has gone by the sketch, then waits for
+//! the others and routes by the merged sketch's quantiles.
 use std::fmt::{self, Debug, Formatter};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -69,6 +71,8 @@ use datafusion::physical_plan::{
     SendableRecordBatchStream,
 };
 use futures::{FutureExt, StreamExt};
+
+use crate::range_sketch::KeyStats;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -84,7 +88,7 @@ pub struct OrderedRangeRepartitionExec {
     order_by: Vec<PhysicalSortExpr>,
     /// The K-1 boundaries, in the routing expression's sort order. Output `p`
     /// holds keys in `[cuts[p-1], cuts[p])`, half-open.
-    cuts: Vec<ScalarValue>,
+    cuts: Cuts,
     /// Lazy channel + merge-stream setup guarded by `Mutex`. The first
     /// `execute()` call spawns the N input-reader tasks, wires N × K channels,
     /// and constructs K `StreamingMerge` streams, one per output partition.
@@ -92,6 +96,34 @@ pub struct OrderedRangeRepartitionExec {
     state: Arc<Mutex<DispatchState>>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
+}
+
+/// Where the cuts come from.
+#[derive(Debug, Clone)]
+enum Cuts {
+    Fixed(Arc<[ScalarValue]>),
+    /// From a sketch of the routing key, for `outputs` outputs.
+    Sketched {
+        stats: Arc<KeyStats>,
+        outputs: usize,
+    },
+}
+
+impl Cuts {
+    fn outputs(&self) -> usize {
+        match self {
+            Cuts::Fixed(cuts) => cuts.len() + 1,
+            Cuts::Sketched { outputs, .. } => *outputs,
+        }
+    }
+
+    /// The cuts; for sketched ones, once every input partition has drained.
+    async fn resolve(&self) -> Arc<[ScalarValue]> {
+        match self {
+            Cuts::Fixed(cuts) => cuts.clone(),
+            Cuts::Sketched { stats, outputs } => stats.cuts(*outputs).await,
+        }
+    }
 }
 
 /// Per-exec-instance lazy state.
@@ -109,6 +141,26 @@ impl OrderedRangeRepartitionExec {
         input: Arc<dyn ExecutionPlan>,
         order_by: Vec<PhysicalSortExpr>,
         cuts: Vec<ScalarValue>,
+    ) -> Result<Self> {
+        Self::with_cuts(input, order_by, Cuts::Fixed(cuts.into()))
+    }
+
+    /// `outputs` partitions, cut at equal shares of the rows by `stats`, a
+    /// [`crate::range_sketch::KeySketchExec`]'s sketch of the routing key
+    /// below the sort that feeds `input`.
+    pub fn try_new_sketched(
+        input: Arc<dyn ExecutionPlan>,
+        order_by: Vec<PhysicalSortExpr>,
+        stats: Arc<KeyStats>,
+        outputs: usize,
+    ) -> Result<Self> {
+        Self::with_cuts(input, order_by, Cuts::Sketched { stats, outputs })
+    }
+
+    fn with_cuts(
+        input: Arc<dyn ExecutionPlan>,
+        order_by: Vec<PhysicalSortExpr>,
+        cuts: Cuts,
     ) -> Result<Self> {
         if order_by.is_empty() {
             return internal_err!(
@@ -134,7 +186,7 @@ impl OrderedRangeRepartitionExec {
         let properties = Arc::new(
             PlanProperties::new(
                 eq_properties,
-                Partitioning::UnknownPartitioning(cuts.len() + 1),
+                Partitioning::UnknownPartitioning(cuts.outputs()),
                 input.pipeline_behavior(),
                 input.boundedness(),
             )
@@ -160,7 +212,7 @@ impl OrderedRangeRepartitionExec {
 
     /// K — the output partition count.
     pub fn output_partitions(&self) -> usize {
-        self.cuts.len() + 1
+        self.cuts.outputs()
     }
 }
 
@@ -178,7 +230,7 @@ impl DisplayAs for OrderedRangeRepartitionExec {
         let routing = &self.order_by[0];
         write!(
             f,
-            "OrderedRangeRepartitionExec: routing={} {} → {} sorted partitions",
+            "OrderedRangeRepartitionExec: routing={} {} → {} sorted partitions{}",
             routing.expr,
             if routing.options.descending {
                 "desc"
@@ -186,6 +238,10 @@ impl DisplayAs for OrderedRangeRepartitionExec {
                 "asc"
             },
             self.output_partitions(),
+            match self.cuts {
+                Cuts::Fixed(_) => "",
+                Cuts::Sketched { .. } => ", cuts sketched",
+            }
         )
     }
 }
@@ -259,7 +315,7 @@ impl ExecutionPlan for OrderedRangeRepartitionExec {
                 children.len()
             );
         };
-        Ok(Arc::new(OrderedRangeRepartitionExec::try_new(
+        Ok(Arc::new(OrderedRangeRepartitionExec::with_cuts(
             input.clone(),
             self.order_by.clone(),
             self.cuts.clone(),
@@ -324,7 +380,7 @@ impl OrderedRangeRepartitionExec {
             senders_per_input.push(senders);
         }
 
-        let cuts: Arc<[ScalarValue]> = self.cuts.clone().into();
+        let cuts = self.cuts.clone();
         // `SpawnedTask` aborts its tokio task on drop. The output streams hold
         // the tasks, not this exec: a caller may drop the plan once it has its
         // streams (`execute_stream_partitioned` does), and the scatter has to
@@ -447,11 +503,25 @@ async fn scatter_input_partition(
     ctx: Arc<TaskContext>,
     routing_sort: PhysicalSortExpr,
     outputs: Outputs,
-    cuts: Arc<[ScalarValue]>,
+    cuts: Cuts,
     metrics: ScatterMetrics,
 ) -> Result<()> {
     let mut stream = child.execute(input_partition, ctx)?;
-    while let Some(batch_result) = stream.next().await {
+    // Sketched cuts are known once every partition's input has gone by the
+    // sketch; this partition's has once its first sorted batch is out.
+    let Some(first) = stream.next().await else {
+        return Ok(());
+    };
+    let mut first = Some(first?);
+    let cuts = cuts.resolve().await;
+    loop {
+        let batch_result = match first.take() {
+            Some(batch) => Ok(batch),
+            None => match stream.next().await {
+                Some(batch) => batch,
+                None => break,
+            },
+        };
         // Every downstream merger dropped its receiver, or every output is
         // closed — no one's listening.
         if lock(&outputs)?.iter().flatten().all(|s| s.is_closed()) {

@@ -76,6 +76,7 @@ use crate::osm_lines::WayLinesExec;
 use crate::osm_provider::{node_partition_cuts, way_partition_cuts};
 use crate::osm_way_nodes::WayNodesExec;
 use crate::range_repartition::OrderedRangeRepartitionExec;
+use crate::range_sketch::{KeySketchExec, KeyStats};
 
 /// The S2 level of the output files' cells (~140 km).
 const COARSE_LEVEL: u8 = 6;
@@ -269,19 +270,22 @@ pub async fn raw_node_cells_plan(
 }
 
 /// Sorts rows by `(coarse, cell)` and routes them so that each level-6 cell is
-/// in one output partition.
+/// in one output partition, the partitions cut at equal shares of the rows by a
+/// sketch of `coarse` taken on the way into the sort (dense regions spread over
+/// many partitions; a cell is never split, as cuts are `coarse` values).
 fn route_by_cell(rows: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    let partitions = rows.output_partitioning().partition_count();
+    let stats = KeyStats::new(partitions);
+    let rows: Arc<dyn ExecutionPlan> =
+        Arc::new(KeySketchExec::try_new(rows, "coarse", stats.clone())?);
     let schema = rows.schema();
     let by_cell = vec![
         PhysicalSortExpr::new_default(col("coarse", &schema)?),
         PhysicalSortExpr::new_default(col("cell", &schema)?),
     ];
     let sorted = sort_each_partition(rows, by_cell.clone())?;
-    let partitions = sorted.output_partitioning().partition_count();
-    Ok(Arc::new(OrderedRangeRepartitionExec::try_new(
-        sorted,
-        by_cell,
-        coarse_cuts(partitions),
+    Ok(Arc::new(OrderedRangeRepartitionExec::try_new_sketched(
+        sorted, by_cell, stats, partitions,
     )?))
 }
 
@@ -584,25 +588,6 @@ fn sort_each_partition(
 fn int64_cuts(cuts: Vec<i64>) -> Vec<ScalarValue> {
     cuts.into_iter()
         .map(|id| ScalarValue::Int64(Some(id)))
-        .collect()
-}
-
-/// `parts - 1` cuts at level-6 cell boundaries, evenly spaced along the S2
-/// curve. They keep each level-6 cell in one partition, but balance only a
-/// planet-wide spread: a single region lands in few partitions. Cuts sampled
-/// from the data would balance any extract.
-fn coarse_cuts(parts: usize) -> Vec<ScalarValue> {
-    let bits = 2 * COARSE_LEVEL as u64;
-    let cells = 6u64 << bits;
-    (1..parts as u64)
-        .map(|p| {
-            // The index-th level-6 cell along the curve: its face, its position
-            // on the face, then the trailing 1 bit that marks the level.
-            let index = cells * p / parts as u64;
-            let (face, pos) = (index >> bits, index & ((1 << bits) - 1));
-            let id = (face << 61) | (pos << (61 - bits)) | (1u64 << (60 - bits));
-            ScalarValue::UInt64(Some(id))
-        })
         .collect()
 }
 
