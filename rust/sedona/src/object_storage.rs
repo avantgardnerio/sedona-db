@@ -197,7 +197,10 @@ pub async fn get_s3_object_store_builder(
                 })?
                 .clone();
 
-            let credentials = Arc::new(S3CredentialProvider { credentials });
+            let credentials = Arc::new(S3CredentialProvider {
+                credentials,
+                cached: Default::default(),
+            });
             builder = builder.with_credentials(credentials);
         }
     }
@@ -233,7 +236,16 @@ pub async fn get_s3_object_store_builder(
 #[derive(Debug)]
 struct S3CredentialProvider {
     credentials: aws_credential_types::provider::SharedCredentialsProvider,
+    /// The last credentials and when they expire. The provider fetches anew on
+    /// every call (the SDK caches in its own clients, not here), and object_store
+    /// asks for every request: many parallel uploads made the ECS credential
+    /// endpoint answer 429. Reused until [`CREDENTIAL_REFRESH`] before expiry.
+    cached: tokio::sync::Mutex<Option<(Arc<AwsCredential>, Option<std::time::SystemTime>)>>,
 }
+
+/// How long before they expire credentials are fetched again.
+#[cfg(feature = "aws")]
+const CREDENTIAL_REFRESH: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[cfg(feature = "aws")]
 #[async_trait::async_trait]
@@ -241,17 +253,28 @@ impl CredentialProvider for S3CredentialProvider {
     type Credential = AwsCredential;
 
     async fn get_credential(&self) -> object_store::Result<Arc<Self::Credential>> {
+        // Held across the fetch, so concurrent callers wait for one fetch.
+        let mut cached = self.cached.lock().await;
+        if let Some((credential, expiry)) = cached.as_ref() {
+            let fresh = expiry
+                .is_none_or(|expiry| std::time::SystemTime::now() + CREDENTIAL_REFRESH < expiry);
+            if fresh {
+                return Ok(credential.clone());
+            }
+        }
         let creds = self.credentials.provide_credentials().await.map_err(|e| {
             object_store::Error::Generic {
                 store: "S3",
                 source: Box::new(e),
             }
         })?;
-        Ok(Arc::new(AwsCredential {
+        let credential = Arc::new(AwsCredential {
             key_id: creds.access_key_id().to_string(),
             secret_key: creds.secret_access_key().to_string(),
             token: creds.session_token().map(ToString::to_string),
-        }))
+        });
+        *cached = Some((credential.clone(), creds.expiry()));
+        Ok(credential)
     }
 }
 

@@ -41,6 +41,19 @@
 //! ([`crate::range_sketch`]): each scatter task takes its first sorted batch,
 //! which means its own partition's input has gone by the sketch, then waits for
 //! the others and routes by the merged sketch's quantiles.
+//!
+//! The channels are bounded by default: a scatter task waits for a slow
+//! output. That suits inputs that are disjoint in the routing key (id ranges),
+//! where each input feeds one or two outputs. Where every input spans the
+//! whole key range, as after sorting rows from all over the world by cell, the
+//! N sorted inputs all start at the lowest keys: with bounded channels they
+//! advance in step, so only the output owning the current keys has work, and
+//! the outputs run one after another. [`with_spilled_channels`] makes each
+//! channel a spill file read as it's written instead
+//! (DataFusion's `spill_pool`): inputs never wait, and every output merges at
+//! once.
+//!
+//! [`with_spilled_channels`]: OrderedRangeRepartitionExec::with_spilled_channels
 use std::fmt::{self, Debug, Formatter};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -61,10 +74,13 @@ use datafusion::physical_expr::{
 use datafusion::physical_plan::execution_plan::{
     apply_expression_roots, CardinalityEffect, EvaluationType, SchedulingType,
 };
+use datafusion::physical_plan::metrics::SpillMetrics;
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, Time,
 };
 use datafusion::physical_plan::sorts::streaming_merge::StreamingMergeBuilder;
+use datafusion::physical_plan::spill::spill_pool::{self, SpillPoolSink};
+use datafusion::physical_plan::spill::SpillManager;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
@@ -89,6 +105,9 @@ pub struct OrderedRangeRepartitionExec {
     /// The K-1 boundaries, in the routing expression's sort order. Output `p`
     /// holds keys in `[cuts[p-1], cuts[p])`, half-open.
     cuts: Cuts,
+    /// Channels are spill files rather than bounded queues
+    /// ([`Self::with_spilled_channels`]).
+    spilled: bool,
     /// Lazy channel + merge-stream setup guarded by `Mutex`. The first
     /// `execute()` call spawns the N input-reader tasks, wires N × K channels,
     /// and constructs K `StreamingMerge` streams, one per output partition.
@@ -204,10 +223,21 @@ impl OrderedRangeRepartitionExec {
             input,
             order_by,
             cuts,
+            spilled: false,
             state,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    /// Sends each output's sub-batches through a spill file, read as it's
+    /// written, instead of a bounded channel: a scatter task never waits for
+    /// an output, so outputs don't take turns when every input spans every
+    /// range. Costs a write and a read of everything routed (usually from the
+    /// page cache). Spills like a sort, with the session's spill compression.
+    pub fn with_spilled_channels(mut self) -> Self {
+        self.spilled = true;
+        self
     }
 
     /// K — the output partition count.
@@ -230,7 +260,7 @@ impl DisplayAs for OrderedRangeRepartitionExec {
         let routing = &self.order_by[0];
         write!(
             f,
-            "OrderedRangeRepartitionExec: routing={} {} → {} sorted partitions{}",
+            "OrderedRangeRepartitionExec: routing={} {} → {} sorted partitions{}{}",
             routing.expr,
             if routing.options.descending {
                 "desc"
@@ -241,6 +271,11 @@ impl DisplayAs for OrderedRangeRepartitionExec {
             match self.cuts {
                 Cuts::Fixed(_) => "",
                 Cuts::Sketched { .. } => ", cuts sketched",
+            },
+            if self.spilled {
+                ", spilled channels"
+            } else {
+                ""
             }
         )
     }
@@ -315,11 +350,13 @@ impl ExecutionPlan for OrderedRangeRepartitionExec {
                 children.len()
             );
         };
-        Ok(Arc::new(OrderedRangeRepartitionExec::with_cuts(
+        let mut exec = OrderedRangeRepartitionExec::with_cuts(
             input.clone(),
             self.order_by.clone(),
             self.cuts.clone(),
-        )?))
+        )?;
+        exec.spilled = self.spilled;
+        Ok(Arc::new(exec))
     }
 
     fn execute(
@@ -363,19 +400,59 @@ impl OrderedRangeRepartitionExec {
 
         // Two layouts of the same channels:
         //   • senders_per_input[i][p]: scatter task i's handle to output p.
-        //   • receivers_per_output[p]: N receivers feeding output p's merge.
-        let mut senders_per_input: Vec<Vec<mpsc::Sender<Result<RecordBatch>>>> =
-            Vec::with_capacity(input_partitions);
-        let mut receivers_per_output: Vec<Vec<mpsc::Receiver<Result<RecordBatch>>>> = (0
-            ..output_partitions)
+        //   • receivers_per_output[p]: N sub-streams feeding output p's merge.
+        let mut senders_per_input: Vec<Vec<Sink>> = Vec::with_capacity(input_partitions);
+        let mut receivers_per_output: Vec<Vec<SendableRecordBatchStream>> = (0..output_partitions)
             .map(|_| Vec::with_capacity(input_partitions))
             .collect();
+        // Spilled: one spill manager per output, so each output's spills show
+        // in its own partition's metrics.
+        let spill_managers: Vec<Arc<SpillManager>> = if self.spilled {
+            (0..output_partitions)
+                .map(|output| {
+                    Arc::new(
+                        SpillManager::new(
+                            ctx.runtime_env(),
+                            SpillMetrics::new(&self.metrics, output),
+                            schema.clone(),
+                        )
+                        .with_compression_type(ctx.session_config().spill_compression()),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let max_file_size = ctx
+            .session_config()
+            .options()
+            .execution
+            .max_spill_file_size_bytes
+            .get();
         for _ in 0..input_partitions {
             let mut senders = Vec::with_capacity(output_partitions);
-            for per_output_receivers in receivers_per_output.iter_mut() {
+            for (output, per_output_receivers) in receivers_per_output.iter_mut().enumerate() {
                 let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-                senders.push(tx);
-                per_output_receivers.push(rx);
+                let errors = Box::pin(RecordBatchStreamAdapter::new(
+                    schema.clone(),
+                    ReceiverStream::new(rx),
+                )) as SendableRecordBatchStream;
+                if self.spilled {
+                    // The file, then whatever error the scatter ended with.
+                    let (file, reader) =
+                        spill_pool::spsc_channel(max_file_size, spill_managers[output].clone());
+                    senders.push(Sink::Spill {
+                        file: Arc::new(file),
+                        errors: tx,
+                    });
+                    per_output_receivers.push(Box::pin(RecordBatchStreamAdapter::new(
+                        schema.clone(),
+                        reader.chain(errors),
+                    )));
+                } else {
+                    senders.push(Sink::Channel(tx));
+                    per_output_receivers.push(errors);
+                }
             }
             senders_per_input.push(senders);
         }
@@ -408,16 +485,7 @@ impl OrderedRangeRepartitionExec {
         // One `StreamingMerge` per output partition, merging the N
         // sub-streams that target it, in sort order.
         let mut merged_streams = Vec::with_capacity(output_partitions);
-        for (output_partition, receivers) in receivers_per_output.into_iter().enumerate() {
-            let sub_streams: Vec<SendableRecordBatchStream> = receivers
-                .into_iter()
-                .map(|rx| {
-                    Box::pin(RecordBatchStreamAdapter::new(
-                        schema.clone(),
-                        ReceiverStream::new(rx),
-                    )) as SendableRecordBatchStream
-                })
-                .collect();
+        for (output_partition, sub_streams) in receivers_per_output.into_iter().enumerate() {
             let merged = StreamingMergeBuilder::new()
                 .with_streams(sub_streams)
                 .with_schema(schema.clone())
@@ -476,9 +544,46 @@ impl ScatterMetrics {
     }
 }
 
+/// A scatter task's way to one output.
+#[derive(Clone)]
+enum Sink {
+    /// A bounded channel: a full one suspends the scatter (backpressure).
+    Channel(mpsc::Sender<Result<RecordBatch>>),
+    /// A spill file the output reads as it's written, which never blocks, and
+    /// a channel after it for the scatter's error, if it ends with one.
+    Spill {
+        file: Arc<SpillPoolSink>,
+        errors: mpsc::Sender<Result<RecordBatch>>,
+    },
+}
+
+impl Sink {
+    async fn send(&self, batch: RecordBatch) -> Result<()> {
+        match self {
+            // A send error means that output's reader is gone.
+            Sink::Channel(tx) => {
+                let _ = tx.send(Ok(batch)).await;
+                Ok(())
+            }
+            Sink::Spill { file, .. } => file.push_batch(&batch),
+        }
+    }
+
+    async fn send_error(&self, err: datafusion::error::DataFusionError) {
+        let (Sink::Channel(tx) | Sink::Spill { errors: tx, .. }) = self;
+        let _ = tx.send(Err(err)).await;
+    }
+
+    /// The output's reader is gone.
+    fn is_closed(&self) -> bool {
+        let (Sink::Channel(tx) | Sink::Spill { errors: tx, .. }) = self;
+        tx.is_closed()
+    }
+}
+
 /// One scatter task's senders, one slot per output. `None` once that output is
 /// closed.
-type Slots = Vec<Option<mpsc::Sender<Result<RecordBatch>>>>;
+type Slots = Vec<Option<Sink>>;
 
 /// [`Slots`] shared between the scatter and its guard, so that an error or
 /// panic can still reach every output the scatter hadn't closed.
@@ -554,8 +659,8 @@ async fn scatter_input_partition(
             };
             let send_timer = metrics.send_time.timer();
             // A full channel suspends this task, and so the input read:
-            // backpressure. A send error means that output's reader is gone.
-            let _ = sender.send(Ok(sub)).await;
+            // backpressure. A spill file takes the batch at disk speed.
+            sender.send(sub).await?;
             send_timer.done();
             metrics.scattered_batches.add(1);
         }
@@ -634,18 +739,15 @@ pub(crate) fn split_batch_by_range(
 /// Best-effort broadcast of a terminal error to every output channel.
 /// `DataFusionError` isn't `Clone`; serialize via `to_string` and re-wrap as
 /// `Internal` on replicas beyond the first.
-async fn broadcast_error(
-    senders: &[mpsc::Sender<Result<RecordBatch>>],
-    err: datafusion::error::DataFusionError,
-) {
+async fn broadcast_error(senders: &[Sink], err: datafusion::error::DataFusionError) {
     let message = err.to_string();
     let mut first = Some(err);
     for sender in senders.iter() {
-        let payload = match first.take() {
-            Some(original) => Err(original),
-            None => Err(internal_datafusion_err!("{}", message)),
+        let err = match first.take() {
+            Some(original) => original,
+            None => internal_datafusion_err!("{}", message),
         };
-        let _ = sender.send(payload).await;
+        sender.send_error(err).await;
     }
 }
 

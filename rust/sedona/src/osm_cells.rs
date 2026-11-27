@@ -125,12 +125,10 @@ pub async fn write_cells(
     dest: &str,
     file_name: &str,
 ) -> Result<(usize, usize)> {
-    ensure_object_store_registered(&mut ctx.state(), dest).await?;
-    let url = ListingTableUrl::parse(dest)?;
-    let store = ctx.runtime_env().object_store(&url)?;
+    let (store, prefix) = object_store_at(ctx, dest).await?;
     let streams = execute_stream_partitioned(plan, ctx.task_ctx())?;
     let writers = streams.into_iter().map(|stream| {
-        let (store, prefix) = (store.clone(), url.prefix().clone());
+        let (store, prefix) = (store.clone(), prefix.clone());
         let file_name = file_name.to_string();
         tokio::spawn(async move { write_partition(stream, store, &prefix, &file_name).await })
     });
@@ -142,6 +140,18 @@ pub async fn write_cells(
         rows += r;
     }
     Ok((files, rows))
+}
+
+/// The object store behind `dest` (a local directory or a URL such as
+/// `s3://bucket/prefix`), registered with `ctx` as [`write_cells`] does, and
+/// the path of `dest` in it.
+pub async fn object_store_at(
+    ctx: &SessionContext,
+    dest: &str,
+) -> Result<(Arc<dyn ObjectStore>, ObjectPath)> {
+    ensure_object_store_registered(&mut ctx.state(), dest).await?;
+    let url = ListingTableUrl::parse(dest)?;
+    Ok((ctx.runtime_env().object_store(&url)?, url.prefix().clone()))
 }
 
 /// One line per way: `(way, geometry)`, in way order, in the way scan's ranges.
@@ -284,9 +294,12 @@ fn route_by_cell(rows: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>>
         PhysicalSortExpr::new_default(col("cell", &schema)?),
     ];
     let sorted = sort_each_partition(rows, by_cell.clone())?;
-    Ok(Arc::new(OrderedRangeRepartitionExec::try_new_sketched(
-        sorted, by_cell, stats, partitions,
-    )?))
+    // Every partition holds cells from all over the world, so with bounded
+    // channels the outputs would take turns: spill them instead.
+    Ok(Arc::new(
+        OrderedRangeRepartitionExec::try_new_sketched(sorted, by_cell, stats, partitions)?
+            .with_spilled_channels(),
+    ))
 }
 
 fn raw_way_rows_schema() -> SchemaRef {
