@@ -1,0 +1,280 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Value-range router over unordered inputs, ported from Ballista's
+//! `UnorderedRangeRepartitionExec`: reads N input partitions with no sort
+//! assumption and sends each row to one of K outputs by its routing key, output
+//! `p` owning `[cut[p-1], cut[p])`. Nothing comes out sorted; a `SortExec` on
+//! each output sorts it.
+//!
+//! ```text
+//!  rows → KeySketchExec → BufferExec (dam) → UnorderedRangeRepartitionExec (K) → SortExec, each output
+//! ```
+//!
+//! The cuts come from the sketch ([`KeyStats::cuts_now`]) when the first batch
+//! reaches a scatter task, which is when the dam below it has broken: the
+//! sketch has seen as much of the input as memory held. Unsorted batches carry
+//! keys from the whole range, so every output gets work from every input at
+//! once, and the channels can be small and bounded: a scatter task waits only
+//! while an output's sort is busy taking a batch.
+use std::fmt::{self, Formatter};
+use std::sync::{Arc, Mutex};
+
+use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
+use datafusion::common::runtime::SpawnedTask;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{internal_datafusion_err, internal_err, Result};
+use datafusion::execution::TaskContext;
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalSortExpr};
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::metrics::{
+    BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+    PhysicalExpr, PlanProperties, SendableRecordBatchStream,
+};
+use futures::StreamExt;
+use tokio::sync::mpsc;
+
+use crate::range_repartition::split_batch_by_range;
+use crate::range_sketch::KeyStats;
+
+/// Batches in flight per output: double buffering, one sent while the output's
+/// sort takes another (`SEDONA_ROUTE_CHANNEL` overrides it, for experiments).
+const CHANNEL_CAPACITY: usize = 2;
+
+type Sender = mpsc::Sender<Result<RecordBatch>>;
+
+pub struct UnorderedRangeRepartitionExec {
+    input: Arc<dyn ExecutionPlan>,
+    routing: PhysicalSortExpr,
+    stats: Arc<KeyStats>,
+    outputs: usize,
+    state: Arc<Mutex<State>>,
+    properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
+}
+
+/// Set up by the first `execute`: one receiver per output (taken by its
+/// `execute`), and the scatter tasks, aborted when this is dropped.
+#[derive(Default)]
+struct State {
+    receivers: Vec<Option<mpsc::Receiver<Result<RecordBatch>>>>,
+    tasks: Vec<SpawnedTask<()>>,
+}
+
+impl fmt::Debug for UnorderedRangeRepartitionExec {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "UnorderedRangeRepartitionExec({})", self.outputs)
+    }
+}
+
+impl UnorderedRangeRepartitionExec {
+    /// Routes `input` by `routing` (a `UInt64` the sketch in `stats` is of)
+    /// into `outputs` partitions.
+    pub fn try_new(
+        input: Arc<dyn ExecutionPlan>,
+        routing: PhysicalSortExpr,
+        stats: Arc<KeyStats>,
+        outputs: usize,
+    ) -> Result<Self> {
+        if outputs == 0 {
+            return internal_err!("UnorderedRangeRepartitionExec needs at least one output");
+        }
+        let properties = PlanProperties::new(
+            EquivalenceProperties::new(input.schema()),
+            Partitioning::UnknownPartitioning(outputs),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        );
+        Ok(Self {
+            input,
+            routing,
+            stats,
+            outputs,
+            state: Arc::new(Mutex::new(State::default())),
+            properties: Arc::new(properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+        })
+    }
+
+    /// Starts a scatter task per input partition, and makes the channels.
+    fn start(&self, state: &mut State, ctx: &Arc<TaskContext>) {
+        let capacity = std::env::var("SEDONA_ROUTE_CHANNEL")
+            .ok()
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(CHANNEL_CAPACITY);
+        let (senders, receivers): (Vec<Sender>, Vec<_>) =
+            (0..self.outputs).map(|_| mpsc::channel(capacity)).unzip();
+        state.receivers = receivers.into_iter().map(Some).collect();
+        let senders: Arc<[Sender]> = senders.into();
+        for input in 0..self.input.output_partitioning().partition_count() {
+            let send_time =
+                MetricBuilder::new(&self.metrics).subset_time("scatter_send_time", input);
+            let task = scatter(
+                self.input.clone(),
+                input,
+                ctx.clone(),
+                self.routing.clone(),
+                self.stats.clone(),
+                senders.clone(),
+                send_time,
+            );
+            let senders = senders.clone();
+            state.tasks.push(SpawnedTask::spawn(async move {
+                if let Err(e) = task.await {
+                    // Every output fails, rather than ending as if done.
+                    let message = e.to_string();
+                    for s in senders.iter() {
+                        let _ = s
+                            .send(Err(internal_datafusion_err!("scatter: {message}")))
+                            .await;
+                    }
+                }
+            }));
+        }
+    }
+}
+
+/// One input partition's rows, each to its output.
+async fn scatter(
+    input: Arc<dyn ExecutionPlan>,
+    partition: usize,
+    ctx: Arc<TaskContext>,
+    routing: PhysicalSortExpr,
+    stats: Arc<KeyStats>,
+    senders: Arc<[Sender]>,
+    send_time: datafusion::physical_plan::metrics::Time,
+) -> Result<()> {
+    let mut stream = input.execute(partition, ctx)?;
+    while let Some(batch) = stream.next().await {
+        let batch = batch?;
+        let cuts = stats.cuts_now(senders.len()).await;
+        let splits = split_batch_by_range(&batch, &routing.expr, &cuts, routing.options)?;
+        for (output, part) in splits.into_iter().enumerate() {
+            if part.num_rows() == 0 {
+                continue;
+            }
+            let _timer = send_time.timer();
+            // A closed output (its consumer gone) just stops getting rows.
+            let _ = senders[output].send(Ok(part)).await;
+        }
+        if senders.iter().all(|s| s.is_closed()) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+impl DisplayAs for UnorderedRangeRepartitionExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "UnorderedRangeRepartitionExec: routing={} → {} unsorted partitions, cuts sketched",
+            self.routing, self.outputs
+        )
+    }
+}
+
+impl ExecutionPlan for UnorderedRangeRepartitionExec {
+    fn name(&self) -> &str {
+        "UnorderedRangeRepartitionExec"
+    }
+
+    fn schema(&self) -> SchemaRef {
+        self.input.schema()
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        f(&self.routing.expr)
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![false]
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![false]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [input] = children.as_slice() else {
+            return internal_err!("UnorderedRangeRepartitionExec expects exactly one child");
+        };
+        Ok(Arc::new(Self::try_new(
+            input.clone(),
+            self.routing.clone(),
+            self.stats.clone(),
+            self.outputs,
+        )?))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        ctx: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| internal_datafusion_err!("router state mutex poisoned"))?;
+        if state.receivers.is_empty() {
+            self.start(&mut state, &ctx);
+        }
+        let Some(slot) = state.receivers.get_mut(partition) else {
+            return internal_err!("UnorderedRangeRepartitionExec has no partition {partition}");
+        };
+        let Some(receiver) = slot.take() else {
+            return internal_err!("UnorderedRangeRepartitionExec partition {partition} run twice");
+        };
+        drop(state);
+        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let stream = futures::stream::unfold(receiver, |mut r| async move {
+            r.recv().await.map(|batch| (batch, r))
+        })
+        .inspect(move |batch| {
+            if let Ok(batch) = batch {
+                metrics.record_output(batch.num_rows());
+            }
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            stream,
+        )))
+    }
+}

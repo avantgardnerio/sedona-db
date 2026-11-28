@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+pub mod buffer;
 pub mod catalog;
 mod catalog_planner;
 pub mod context;
@@ -39,4 +40,5 @@ pub mod record_batch_reader_provider;
 pub mod show;
 pub mod size_parser;
 pub mod type_planner;
+pub mod unordered_range_repartition;
 pub mod url_table;

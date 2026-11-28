@@ -20,18 +20,22 @@
 //! `RuntimeStatsExec`, but in-process and for one integer key, so the sketch
 //! is a plain [`KllSketch<u64>`].
 //!
-//! Each partition's stream keeps its own sketch and hands it to the shared
-//! [`KeyStats`] when it ends (or is dropped), counting itself drained.
+//! Each partition's stream sketches into its own slot of the shared
+//! [`KeyStats`], and counts itself drained when it ends (or is dropped).
 //! [`KeyStats::cuts`] waits until every partition has drained, merges the
-//! sketches, and returns the keys at equal shares of the rows.
+//! sketches, and returns the keys at equal shares of the rows;
+//! [`KeyStats::cuts_now`] merges what the sketches have seen so far.
 //!
 //! ```text
-//! rows → KeySketchExec → SortExec → OrderedRangeRepartitionExec (cuts from the sketch)
+//! rows → KeySketchExec → SortExec → OrderedRangeRepartitionExec (cuts)
+//! rows → KeySketchExec → BufferExec (dam) → UnorderedRangeRepartitionExec (cuts_now) → SortExec
 //! ```
 //!
-//! The `SortExec` is the dam: it emits nothing until its whole input has gone
-//! by the sketch, so by the time a scatter task has a sorted batch, its own
-//! partition has drained, and it waits only for the others.
+//! In the first, the `SortExec` is the dam: it emits nothing until its whole
+//! input has gone by the sketch, so by the time a scatter task has a sorted
+//! batch, its own partition has drained, and it waits only for the others. In
+//! the second, the `BufferExec` holds rows until memory runs short, and the
+//! cuts come from what had gone by the sketch by then.
 use std::fmt::{self, Formatter};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -56,10 +60,10 @@ use crate::kll::KllSketch;
 /// KLL capacity: Ballista's choice, worst-case rank error ~0.2% at 1M rows.
 const KLL_K: usize = 800;
 
-/// The sketches of every partition, once drained, and the cuts from them.
+/// Every partition's sketch, and the cuts from them.
 #[derive(Debug)]
 pub struct KeyStats {
-    sketches: Mutex<Vec<KllSketch<u64>>>,
+    sketches: Vec<Mutex<KllSketch<u64>>>,
     /// Partitions not yet drained.
     remaining: watch::Sender<usize>,
     cuts: OnceCell<Arc<[ScalarValue]>>,
@@ -68,14 +72,15 @@ pub struct KeyStats {
 impl KeyStats {
     pub fn new(partitions: usize) -> Arc<Self> {
         Arc::new(Self {
-            sketches: Mutex::new(Vec::with_capacity(partitions)),
+            sketches: (0..partitions)
+                .map(|_| Mutex::new(KllSketch::new(KLL_K)))
+                .collect(),
             remaining: watch::Sender::new(partitions),
             cuts: OnceCell::new(),
         })
     }
 
-    fn drained(&self, sketch: KllSketch<u64>) {
-        self.sketches.lock().unwrap().push(sketch);
+    fn drained(&self) {
         self.remaining.send_modify(|r| *r = r.saturating_sub(1));
     }
 
@@ -87,24 +92,37 @@ impl KeyStats {
             .get_or_init(|| async {
                 let mut remaining = self.remaining.subscribe();
                 let _ = remaining.wait_for(|&r| r == 0).await;
-                let mut all = KllSketch::new(KLL_K);
-                for sketch in self.sketches.lock().unwrap().drain(..) {
-                    all.merge(sketch);
-                }
-                let rows = all.count();
-                let ranks: Vec<u64> = (1..outputs as u64)
-                    .map(|i| rows * i / outputs as u64)
-                    .collect();
-                let cuts: Arc<[ScalarValue]> = all
-                    .at_ranks(&ranks)
-                    .into_iter()
-                    .map(|key| ScalarValue::UInt64(Some(key.copied().unwrap_or(0))))
-                    .collect();
-                log::info!("sketched cuts for {outputs} outputs over {rows} rows: {cuts:?}");
-                cuts
+                self.merged_cuts(outputs)
             })
             .await
             .clone()
+    }
+
+    /// As [`Self::cuts`], but from what the sketches have seen so far, without
+    /// waiting for any partition to drain. Computed once.
+    pub async fn cuts_now(&self, outputs: usize) -> Arc<[ScalarValue]> {
+        self.cuts
+            .get_or_init(|| async { self.merged_cuts(outputs) })
+            .await
+            .clone()
+    }
+
+    fn merged_cuts(&self, outputs: usize) -> Arc<[ScalarValue]> {
+        let mut all = KllSketch::new(KLL_K);
+        for sketch in &self.sketches {
+            all.merge(sketch.lock().unwrap().clone());
+        }
+        let rows = all.count();
+        let ranks: Vec<u64> = (1..outputs as u64)
+            .map(|i| rows * i / outputs as u64)
+            .collect();
+        let cuts: Arc<[ScalarValue]> = all
+            .at_ranks(&ranks)
+            .into_iter()
+            .map(|key| ScalarValue::UInt64(Some(key.copied().unwrap_or(0))))
+            .collect();
+        log::info!("sketched cuts for {outputs} outputs over {rows} rows: {cuts:?}");
+        cuts
     }
 }
 
@@ -130,7 +148,7 @@ impl KeySketchExec {
         if field.data_type() != &DataType::UInt64 {
             return internal_err!("KeySketchExec sketches UInt64, not {}", field.data_type());
         }
-        if *stats.remaining.borrow() != input.output_partitioning().partition_count() {
+        if stats.sketches.len() != input.output_partitioning().partition_count() {
             return internal_err!("KeySketchExec's stats are for a different partition count");
         }
         Ok(Self {
@@ -199,7 +217,8 @@ impl ExecutionPlan for KeySketchExec {
         Ok(Box::pin(SketchStream {
             input: self.input.execute(partition, ctx)?,
             column: self.column,
-            sketch: Some(KllSketch::new(KLL_K)),
+            partition,
+            drained: false,
             stats: self.stats.clone(),
         }))
     }
@@ -208,15 +227,17 @@ impl ExecutionPlan for KeySketchExec {
 struct SketchStream {
     input: SendableRecordBatchStream,
     column: usize,
-    /// Until handed to `stats`, at the end or on drop.
-    sketch: Option<KllSketch<u64>>,
+    /// Its slot in `stats`.
+    partition: usize,
+    /// Counted drained in `stats`, at the end or on drop.
+    drained: bool,
     stats: Arc<KeyStats>,
 }
 
 impl SketchStream {
     fn drained(&mut self) {
-        if let Some(sketch) = self.sketch.take() {
-            self.stats.drained(sketch);
+        if !std::mem::replace(&mut self.drained, true) {
+            self.stats.drained();
         }
     }
 }
@@ -229,9 +250,8 @@ impl Stream for SketchStream {
         match &polled {
             Poll::Ready(Some(Ok(batch))) => {
                 let keys = batch.column(self.column).as_primitive::<UInt64Type>();
-                if let Some(sketch) = self.sketch.as_mut() {
-                    sketch.absorb_slice(keys.values());
-                }
+                let sketch = &self.stats.sketches[self.partition];
+                sketch.lock().unwrap().absorb_slice(keys.values());
             }
             Poll::Ready(None) => self.drained(),
             _ => {}

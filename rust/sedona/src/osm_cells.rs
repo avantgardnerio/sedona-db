@@ -71,12 +71,14 @@ use s2::latlng::LatLng;
 use s2::rect::Rect;
 use s2::region::RegionCoverer;
 
+use crate::buffer::BufferExec;
 use crate::object_storage::ensure_object_store_registered;
 use crate::osm_lines::WayLinesExec;
 use crate::osm_provider::{node_partition_cuts, way_partition_cuts};
 use crate::osm_way_nodes::WayNodesExec;
 use crate::range_repartition::OrderedRangeRepartitionExec;
 use crate::range_sketch::{KeySketchExec, KeyStats};
+use crate::unordered_range_repartition::UnorderedRangeRepartitionExec;
 
 /// The S2 level of the output files' cells (~140 km).
 pub(crate) const COARSE_LEVEL: u8 = 6;
@@ -286,7 +288,16 @@ pub async fn raw_node_cells_plan(
 /// in one output partition, the partitions cut at equal shares of the rows by a
 /// sketch of `coarse` taken on the way into the sort (dense regions spread over
 /// many partitions; a cell is never split, as cuts are `coarse` values).
+///
+/// Two ways, by `SEDONA_ROUTE`: sorted (the default), each input partition
+/// sorted then merged into its outputs, which spills both the sort and the
+/// routing channels when the rows outgrow memory; or `unsorted`, rows routed
+/// as they come (behind a dam, so the sketch has seen what memory holds) and
+/// each output sorted once.
 pub(crate) fn route_by_cell(rows: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    if std::env::var("SEDONA_ROUTE").as_deref() == Ok("unsorted") {
+        return route_by_cell_unsorted(rows);
+    }
     let partitions = rows.output_partitioning().partition_count();
     let stats = KeyStats::new(partitions);
     let rows: Arc<dyn ExecutionPlan> =
@@ -303,6 +314,27 @@ pub(crate) fn route_by_cell(rows: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Exec
         OrderedRangeRepartitionExec::try_new_sketched(sorted, by_cell, stats, partitions)?
             .with_spilled_channels(),
     ))
+}
+
+/// [`route_by_cell`] the unsorted way: sketch → dam → route → sort each output.
+fn route_by_cell_unsorted(rows: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    let partitions = rows.output_partitioning().partition_count();
+    let stats = KeyStats::new(partitions);
+    let rows: Arc<dyn ExecutionPlan> =
+        Arc::new(KeySketchExec::try_new(rows, "coarse", stats.clone())?);
+    let rows: Arc<dyn ExecutionPlan> = Arc::new(BufferExec::new(rows));
+    let schema = rows.schema();
+    let coarse = PhysicalSortExpr::new_default(col("coarse", &schema)?);
+    let routed: Arc<dyn ExecutionPlan> = Arc::new(UnorderedRangeRepartitionExec::try_new(
+        rows,
+        coarse.clone(),
+        stats,
+        partitions,
+    )?);
+    sort_each_partition(
+        routed,
+        vec![coarse, PhysicalSortExpr::new_default(col("cell", &schema)?)],
+    )
 }
 
 fn raw_way_rows_schema() -> SchemaRef {
