@@ -79,7 +79,7 @@ use crate::range_repartition::OrderedRangeRepartitionExec;
 use crate::range_sketch::{KeySketchExec, KeyStats};
 
 /// The S2 level of the output files' cells (~140 km).
-const COARSE_LEVEL: u8 = 6;
+pub(crate) const COARSE_LEVEL: u8 = 6;
 
 /// Rows per Parquet row group: small, so readers fetch an area's rows by the
 /// row groups' statistics on `cell` or `bbox`.
@@ -199,7 +199,10 @@ async fn way_points(ctx: &SessionContext, path: &str) -> Result<Arc<dyn Executio
     )?))
 }
 
-fn project(input: Arc<dyn ExecutionPlan>, columns: &[&str]) -> Result<Arc<dyn ExecutionPlan>> {
+pub(crate) fn project(
+    input: Arc<dyn ExecutionPlan>,
+    columns: &[&str],
+) -> Result<Arc<dyn ExecutionPlan>> {
     let schema = input.schema();
     Ok(Arc::new(ProjectionExec::try_new(
         columns
@@ -231,7 +234,7 @@ pub async fn raw_way_cells_plan(
         "RawWayRows",
         ways,
         raw_way_rows_schema(),
-        raw_way_rows,
+        Arc::new(raw_way_rows),
     )?);
     route_by_cell(rows)
 }
@@ -251,7 +254,7 @@ pub async fn raw_way_cells_plan_dense(
         "RawWayRows",
         ways,
         raw_way_rows_schema(),
-        raw_way_rows,
+        Arc::new(raw_way_rows),
     )?);
     route_by_cell(rows)
 }
@@ -274,7 +277,7 @@ pub async fn raw_node_cells_plan(
         "RawNodeRows",
         nodes,
         raw_node_rows_schema(),
-        raw_node_rows,
+        Arc::new(raw_node_rows),
     )?);
     route_by_cell(rows)
 }
@@ -283,7 +286,7 @@ pub async fn raw_node_cells_plan(
 /// in one output partition, the partitions cut at equal shares of the rows by a
 /// sketch of `coarse` taken on the way into the sort (dense regions spread over
 /// many partitions; a cell is never split, as cuts are `coarse` values).
-fn route_by_cell(rows: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+pub(crate) fn route_by_cell(rows: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     let partitions = rows.output_partitioning().partition_count();
     let stats = KeyStats::new(partitions);
     let rows: Arc<dyn ExecutionPlan> =
@@ -423,10 +426,9 @@ fn raw_node_rows(batch: &RecordBatch) -> Result<RecordBatch> {
 }
 
 /// A function applied to each batch, with the schema it produces: for
-/// per-row transforms that need no state across batches.
-type BatchFn = fn(&RecordBatch) -> Result<RecordBatch>;
+/// per-row transforms (and filters) that need no state across batches.
+pub(crate) type BatchFn = Arc<dyn Fn(&RecordBatch) -> Result<RecordBatch> + Send + Sync>;
 
-#[derive(Debug)]
 pub struct BatchMapExec {
     name: &'static str,
     input: Arc<dyn ExecutionPlan>,
@@ -436,8 +438,14 @@ pub struct BatchMapExec {
     metrics: ExecutionPlanMetricsSet,
 }
 
+impl fmt::Debug for BatchMapExec {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "BatchMapExec({})", self.name)
+    }
+}
+
 impl BatchMapExec {
-    fn try_new(
+    pub(crate) fn try_new(
         name: &'static str,
         input: Arc<dyn ExecutionPlan>,
         schema: SchemaRef,
@@ -501,7 +509,7 @@ impl ExecutionPlan for BatchMapExec {
             self.name,
             input.clone(),
             self.schema.clone(),
-            self.f,
+            self.f.clone(),
         )?))
     }
 
@@ -516,7 +524,7 @@ impl ExecutionPlan for BatchMapExec {
     ) -> Result<SendableRecordBatchStream> {
         let input = self.input.execute(partition, ctx)?;
         let metrics = BaselineMetrics::new(&self.metrics, partition);
-        let f = self.f;
+        let f = self.f.clone();
         let stream = input.map(move |batch| {
             let timer = metrics.elapsed_compute().timer();
             let out = batch.and_then(|batch| f(&batch));
@@ -587,7 +595,7 @@ fn merge_join(
     )?))
 }
 
-fn sort_each_partition(
+pub(crate) fn sort_each_partition(
     input: Arc<dyn ExecutionPlan>,
     by: Vec<PhysicalSortExpr>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -633,7 +641,7 @@ impl OsmCellRowsExec {
     }
 }
 
-fn bbox_fields() -> Fields {
+pub(crate) fn bbox_fields() -> Fields {
     Fields::from(
         ["xmin", "ymin", "xmax", "ymax"]
             .map(|name| Field::new(name, DataType::Float64, false))
@@ -802,7 +810,7 @@ fn cell_rows(
 }
 
 /// A row's tags, from the map of dictionary-encoded strings.
-fn tag_pairs(tags: &MapArray, row: usize) -> Vec<(&str, &str)> {
+pub(crate) fn tag_pairs(tags: &MapArray, row: usize) -> Vec<(&str, &str)> {
     let offsets = tags.value_offsets();
     let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
     let keys = tags.keys().as_dictionary::<Int32Type>();
@@ -865,7 +873,7 @@ const KEPT_WITH_BOUNDARY: [&str; 4] = ["natural", "waterway", "highway", "landus
 
 /// Administrative and other boundaries cover whole states and countries;
 /// nothing in a cell needs them (the osmium + DuckDB splitter's filter).
-fn is_dropped_boundary(tags: &[(&str, &str)]) -> bool {
+pub(crate) fn is_dropped_boundary(tags: &[(&str, &str)]) -> bool {
     let Some((_, boundary)) = tags.iter().find(|(key, _)| *key == "boundary") else {
         return false;
     };
@@ -918,7 +926,7 @@ fn polygon(coords: &[f64]) -> Vec<u8> {
     wkb
 }
 
-fn extent(coords: &[f64]) -> [f64; 4] {
+pub(crate) fn extent(coords: &[f64]) -> [f64; 4] {
     let mut e = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
     for xy in coords.as_chunks::<2>().0 {
         e[0] = e[0].min(xy[0]);
@@ -929,7 +937,7 @@ fn extent(coords: &[f64]) -> [f64; 4] {
     e
 }
 
-fn tags_to_json(tags: &[(&str, &str)]) -> String {
+pub(crate) fn tags_to_json(tags: &[(&str, &str)]) -> String {
     let map: serde_json::Map<String, serde_json::Value> = tags
         .iter()
         .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))

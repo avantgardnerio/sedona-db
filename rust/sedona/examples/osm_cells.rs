@@ -16,7 +16,8 @@
 // under the License.
 
 //! A planet (or extract) .pbf into raw level-6 cell files, as a batch job:
-//! every way, then every tagged node (`coarse=<token>/{ways,nodes}.parquet`),
+//! every way, then every tagged node, then every multipolygon relation as
+//! area pieces (`coarse=<token>/{ways,nodes,areas}.parquet`),
 //! then each stage's executed plan with its metrics, so a run shows where its
 //! time went and how evenly the partitions shared it.
 //!
@@ -32,7 +33,8 @@
 //!
 //! Tuning, as in the `osm_range_repartition` test: `SEDONA_MEMORY_LIMIT_GB`,
 //! `SEDONA_SPILL_DIR`, `SEDONA_SPILL_MAX_GB`, `SEDONA_SPILL_COMPRESSION`,
-//! `SEDONA_PROGRESS_SECS`, `SEDONA_WAY_NODES=sorted`; `RUST_LOG=info` shows the node array and the
+//! `SEDONA_PROGRESS_SECS`, `SEDONA_WAY_NODES=sorted`; `OSM_CELLS_STAGES`
+//! runs only some stages (comma-separated: ways, nodes, areas); `RUST_LOG=info` shows the node array and the
 //! sketched cuts. `OSM_CELLS_VERSION` is printed in the report, to tell runs
 //! apart.
 use std::collections::BTreeMap;
@@ -53,6 +55,7 @@ use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use sedona::context::SedonaContext;
+use sedona::osm_areas::raw_area_cells_plan;
 use sedona::osm_cells::{
     object_store_at, raw_node_cells_plan, raw_way_cells_plan, raw_way_cells_plan_dense,
     write_cells, written,
@@ -104,8 +107,17 @@ async fn main() -> Result<()> {
     let ctx = spilling_context().await;
     let (store, prefix) = object_store_at(&ctx.ctx, report).await?;
     let _reporter = report_progress(start);
-    let stages = [("ways", "ways.parquet"), ("nodes", "nodes.parquet")];
-    for (stage, file_name) in stages {
+    let stages = [
+        ("ways", "ways.parquet"),
+        ("nodes", "nodes.parquet"),
+        ("areas", "areas.parquet"),
+    ];
+    let only = std::env::var("OSM_CELLS_STAGES").ok();
+    let wanted = |stage: &str| {
+        only.as_deref()
+            .is_none_or(|s| s.split(',').any(|w| w == stage))
+    };
+    for (stage, file_name) in stages.into_iter().filter(|(stage, _)| wanted(stage)) {
         let plan = match stage {
             // SEDONA_WAY_NODES=sorted joins way refs to nodes by sorting
             // instead of the node array, which needs ~107 GB for any extract.
@@ -113,7 +125,8 @@ async fn main() -> Result<()> {
                 raw_way_cells_plan(&ctx.ctx, &path).await?
             }
             "ways" => raw_way_cells_plan_dense(&ctx.ctx, &path).await?,
-            _ => raw_node_cells_plan(&ctx.ctx, &path).await?,
+            "nodes" => raw_node_cells_plan(&ctx.ctx, &path).await?,
+            _ => raw_area_cells_plan(&ctx.ctx, &path).await?,
         };
         let stage_start = Instant::now();
         let (files, rows) = write_cells(plan.clone(), &ctx.ctx, cells, file_name).await?;

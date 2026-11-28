@@ -23,6 +23,7 @@ pub mod kll;
 pub mod memory_pool;
 pub mod native_library;
 mod object_storage;
+pub mod osm_areas;
 pub mod osm_cells;
 pub mod osm_lines;
 pub mod osm_provider;

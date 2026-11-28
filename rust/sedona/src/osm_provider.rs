@@ -15,8 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! `sd_osm_nodes('file.osm.pbf')` and `sd_osm_ways('file.osm.pbf')`: the nodes and
-//! the ways of an OpenStreetMap PBF file as tables.
+//! `sd_osm_nodes('file.osm.pbf')`, `sd_osm_ways('file.osm.pbf')` and
+//! `sd_osm_relations('file.osm.pbf')`: the nodes, ways and relations of an
+//! OpenStreetMap PBF file as tables.
 //!
 //! On open, the file's blob headers are walked into an index (each blob's data is
 //! skipped, not read). A file sorted by type then id (`Sort.Type_then_ID`) holds all
@@ -37,7 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::{fmt::Debug, ops::Range, sync::Arc, time::Instant};
 
-use arrow_array::builder::{Int64Builder, ListBuilder};
+use arrow_array::builder::{Int64Builder, Int8Builder, ListBuilder, StringBuilder};
 use arrow_array::types::Int32Type;
 use arrow_array::{
     ArrayRef, DictionaryArray, Float64Array, Int64Array, MapArray, RecordBatch, RecordBatchOptions,
@@ -63,7 +64,7 @@ use datafusion::prelude::Expr;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{plan_err, DataFusionError, ScalarValue};
 use log::info;
-use osmpbf::{BlobReader, BlobType, ByteOffset, PrimitiveBlock};
+use osmpbf::{BlobReader, BlobType, ByteOffset, PrimitiveBlock, RelMemberType};
 
 const MB: f64 = 1024.0 * 1024.0;
 
@@ -86,6 +87,7 @@ struct BlobIndex {
 enum Table {
     Nodes,
     Ways,
+    Relations,
 }
 
 #[derive(Debug)]
@@ -102,6 +104,12 @@ impl OsmTableFunction {
 
     pub fn ways() -> Self {
         Self { table: Table::Ways }
+    }
+
+    pub fn relations() -> Self {
+        Self {
+            table: Table::Relations,
+        }
     }
 }
 
@@ -345,6 +353,7 @@ impl Table {
         match self {
             Table::Nodes => "sd_osm_nodes",
             Table::Ways => "sd_osm_ways",
+            Table::Relations => "sd_osm_relations",
         }
     }
 
@@ -358,12 +367,17 @@ impl Table {
             ],
             Table::Ways => vec![
                 Field::new("id", DataType::Int64, false),
-                Field::new(
-                    "refs",
-                    DataType::List(Arc::new(Field::new_list_field(DataType::Int64, true))),
-                    false,
-                ),
+                Field::new("refs", list(DataType::Int64), false),
                 Field::new("tags", DataType::Map(tag_entries_field(), false), false),
+            ],
+            // Members in order, as three lists: type (MEMBER_NODE, MEMBER_WAY,
+            // MEMBER_RELATION), id, role.
+            Table::Relations => vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("tags", DataType::Map(tag_entries_field(), false), false),
+                Field::new("member_types", list(DataType::Int8), false),
+                Field::new("member_refs", list(DataType::Int64), false),
+                Field::new("member_roles", list(DataType::Utf8), false),
             ],
         };
         Arc::new(Schema::new(fields))
@@ -381,6 +395,9 @@ impl Table {
                     .next()
             }),
             Table::Ways => groups.find_map(|group| group.ways().map(|way| way.id()).next()),
+            Table::Relations => {
+                groups.find_map(|group| group.relations().map(|relation| relation.id()).next())
+            }
         }
     }
 
@@ -388,6 +405,7 @@ impl Table {
         match self {
             Table::Nodes => 0..index.ways,
             Table::Ways => index.ways..index.relations,
+            Table::Relations => index.relations..index.offsets.len(),
         }
     }
 
@@ -397,6 +415,7 @@ impl Table {
         match self {
             Table::Nodes => node_columns(block, want),
             Table::Ways => way_columns(block, want),
+            Table::Relations => relation_columns(block, want),
         }
     }
 }
@@ -666,6 +685,61 @@ fn way_columns(block: &PrimitiveBlock, want: &[bool]) -> (usize, Vec<Option<Arra
         want[2].then(|| tags.finish(string_dictionary(block.raw_stringtable()))),
     ];
     (rows, columns)
+}
+
+/// `sd_osm_relations`' member types.
+pub const MEMBER_NODE: i8 = 0;
+pub const MEMBER_WAY: i8 = 1;
+pub const MEMBER_RELATION: i8 = 2;
+
+/// Relation columns: 0 id, 1 tags, 2 member_types, 3 member_refs, 4 member_roles.
+fn relation_columns(block: &PrimitiveBlock, want: &[bool]) -> (usize, Vec<Option<ArrayRef>>) {
+    let mut rows = 0;
+    let mut ids = Vec::new();
+    let mut tags = Tags::default();
+    let mut types = ListBuilder::new(Int8Builder::new());
+    let mut refs = ListBuilder::new(Int64Builder::new());
+    let mut roles = ListBuilder::new(StringBuilder::new());
+    let strings = block.raw_stringtable();
+    for relation in block.groups().flat_map(|group| group.relations()) {
+        rows += 1;
+        if want[0] {
+            ids.push(relation.id());
+        }
+        if want[1] {
+            tags.append(relation.raw_tags().map(|(k, v)| (k as i32, v as i32)));
+        }
+        if want[2] || want[3] || want[4] {
+            for member in relation.members() {
+                types.values().append_value(match member.member_type {
+                    RelMemberType::Node => MEMBER_NODE,
+                    RelMemberType::Way => MEMBER_WAY,
+                    RelMemberType::Relation => MEMBER_RELATION,
+                });
+                refs.values().append_value(member.member_id);
+                let role = strings
+                    .get(member.role_sid as usize)
+                    .map(|r| String::from_utf8_lossy(r));
+                roles.values().append_value(role.as_deref().unwrap_or(""));
+            }
+            types.append(true);
+            refs.append(true);
+            roles.append(true);
+        }
+    }
+    let columns = vec![
+        want[0].then(|| Arc::new(Int64Array::from(ids)) as ArrayRef),
+        want[1].then(|| tags.finish(string_dictionary(strings))),
+        want[2].then(|| Arc::new(types.finish()) as ArrayRef),
+        want[3].then(|| Arc::new(refs.finish()) as ArrayRef),
+        want[4].then(|| Arc::new(roles.finish()) as ArrayRef),
+    ];
+    (rows, columns)
+}
+
+/// A list column's type, its items nullable (as the list builders make them).
+fn list(item: DataType) -> DataType {
+    DataType::List(Arc::new(Field::new_list_field(item, true)))
 }
 
 /// A block's string table as the dictionary of its tag maps. Strings are UTF-8 by

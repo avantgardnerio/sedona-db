@@ -475,6 +475,10 @@ impl SedonaContext {
             "sd_osm_ways",
             Arc::new(crate::osm_provider::OsmTableFunction::ways()),
         );
+        out.ctx.register_udtf(
+            "sd_osm_relations",
+            Arc::new(crate::osm_provider::OsmTableFunction::relations()),
+        );
 
         out.register_function_set(sedona_raster_gdal::register::default_function_set());
 
