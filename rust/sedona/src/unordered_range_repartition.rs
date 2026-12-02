@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex};
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
+use datafusion::arrow::compute::BatchCoalescer;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{internal_datafusion_err, internal_err, Result};
@@ -153,7 +154,10 @@ impl UnorderedRangeRepartitionExec {
     }
 }
 
-/// One input partition's rows, each to its output.
+/// One input partition's rows, each to its output. An unsorted batch splits
+/// into a sliver per output, so each output's slivers are gathered into whole
+/// batches (the session's batch size) before they're sent: fewer, bigger sends,
+/// and the sorts take batches of the usual size.
 async fn scatter(
     input: Arc<dyn ExecutionPlan>,
     partition: usize,
@@ -163,7 +167,11 @@ async fn scatter(
     senders: Arc<[Sender]>,
     send_time: datafusion::physical_plan::metrics::Time,
 ) -> Result<()> {
+    let batch_size = ctx.session_config().batch_size();
     let mut stream = input.execute(partition, ctx)?;
+    let mut pending: Vec<BatchCoalescer> = (0..senders.len())
+        .map(|_| BatchCoalescer::new(input.schema(), batch_size))
+        .collect();
     while let Some(batch) = stream.next().await {
         let batch = batch?;
         let cuts = stats.cuts_now(senders.len()).await;
@@ -172,12 +180,22 @@ async fn scatter(
             if part.num_rows() == 0 {
                 continue;
             }
-            let _timer = send_time.timer();
-            // A closed output (its consumer gone) just stops getting rows.
-            let _ = senders[output].send(Ok(part)).await;
+            pending[output].push_batch(part)?;
+            while let Some(whole) = pending[output].next_completed_batch() {
+                let _timer = send_time.timer();
+                // A closed output (its consumer gone) just stops getting rows.
+                let _ = senders[output].send(Ok(whole)).await;
+            }
         }
         if senders.iter().all(|s| s.is_closed()) {
-            break;
+            return Ok(());
+        }
+    }
+    for (output, rest) in pending.iter_mut().enumerate() {
+        rest.finish_buffered_batch()?;
+        while let Some(whole) = rest.next_completed_batch() {
+            let _timer = send_time.timer();
+            let _ = senders[output].send(Ok(whole)).await;
         }
     }
     Ok(())
