@@ -289,13 +289,14 @@ pub async fn raw_node_cells_plan(
 /// sketch of `coarse` taken on the way into the sort (dense regions spread over
 /// many partitions; a cell is never split, as cuts are `coarse` values).
 ///
-/// Two ways, by `SEDONA_ROUTE`: sorted (the default), each input partition
-/// sorted then merged into its outputs, which spills both the sort and the
-/// routing channels when the rows outgrow memory; or `unsorted`, rows routed
-/// as they come (behind a dam, so the sketch has seen what memory holds) and
-/// each output sorted once.
+/// Two ways, by `SEDONA_ROUTE`: unsorted (the default), rows routed as they
+/// come (behind a dam, so the sketch has seen what memory holds) and each
+/// output sorted once; or `sorted`, each input partition sorted then merged
+/// into its outputs, which spills both the sort and the routing channels when
+/// the rows outgrow memory. Planet 261116's ways stage: 912 s unsorted, 1,051 s
+/// sorted.
 pub(crate) fn route_by_cell(rows: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-    if std::env::var("SEDONA_ROUTE").as_deref() == Ok("unsorted") {
+    if std::env::var("SEDONA_ROUTE").as_deref() != Ok("sorted") {
         return route_by_cell_unsorted(rows);
     }
     let partitions = rows.output_partitioning().partition_count();
