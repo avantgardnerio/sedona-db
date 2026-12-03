@@ -31,6 +31,7 @@
 //! keys from the whole range, so every output gets work from every input at
 //! once, and the channels can be small and bounded: a scatter task waits only
 //! while an output's sort is busy taking a batch.
+use std::collections::VecDeque;
 use std::fmt::{self, Formatter};
 use std::sync::{Arc, Mutex};
 
@@ -40,6 +41,7 @@ use datafusion::arrow::compute::BatchCoalescer;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{internal_datafusion_err, internal_err, Result};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalSortExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
@@ -60,6 +62,11 @@ use crate::range_sketch::KeyStats;
 /// Batches in flight per output: double buffering, one sent while the output's
 /// sort takes another (`SEDONA_ROUTE_CHANNEL` overrides it, for experiments).
 const CHANNEL_CAPACITY: usize = 2;
+
+/// Bytes of whole batches one input may hold back for outputs whose sorts are
+/// busy (spilling), before it waits for one of them (`SEDONA_ROUTE_BUFFER_MB`
+/// overrides it). Reserved from the memory pool too: a refusal also waits.
+const BUFFER_BYTES: usize = 512 << 20;
 
 type Sender = mpsc::Sender<Result<RecordBatch>>;
 
@@ -157,7 +164,9 @@ impl UnorderedRangeRepartitionExec {
 /// One input partition's rows, each to its output. An unsorted batch splits
 /// into a sliver per output, so each output's slivers are gathered into whole
 /// batches (the session's batch size) before they're sent: fewer, bigger sends,
-/// and the sorts take batches of the usual size.
+/// and the sorts take batches of the usual size. Whole batches wait in an
+/// [`Outbox`] while their output's sort is busy, so one sort pausing to spill
+/// holds up only its own rows, not the input.
 async fn scatter(
     input: Arc<dyn ExecutionPlan>,
     partition: usize,
@@ -168,6 +177,14 @@ async fn scatter(
     send_time: datafusion::physical_plan::metrics::Time,
 ) -> Result<()> {
     let batch_size = ctx.session_config().batch_size();
+    let cap = std::env::var("SEDONA_ROUTE_BUFFER_MB")
+        .ok()
+        .and_then(|mb| mb.parse::<usize>().ok())
+        .map_or(BUFFER_BYTES, |mb| mb << 20);
+    let reservation = MemoryConsumer::new(format!("UnorderedRangeRepartitionExec[{partition}]"))
+        .with_can_spill(true)
+        .register(ctx.memory_pool());
+    let mut outbox = Outbox::new(&senders, reservation, cap, send_time);
     let mut stream = input.execute(partition, ctx)?;
     let mut pending: Vec<BatchCoalescer> = (0..senders.len())
         .map(|_| BatchCoalescer::new(input.schema(), batch_size))
@@ -182,11 +199,11 @@ async fn scatter(
             }
             pending[output].push_batch(part)?;
             while let Some(whole) = pending[output].next_completed_batch() {
-                let _timer = send_time.timer();
-                // A closed output (its consumer gone) just stops getting rows.
-                let _ = senders[output].send(Ok(whole)).await;
+                outbox.push(output, whole);
             }
         }
+        outbox.send_ready();
+        outbox.wait_while_full().await;
         if senders.iter().all(|s| s.is_closed()) {
             return Ok(());
         }
@@ -194,11 +211,141 @@ async fn scatter(
     for (output, rest) in pending.iter_mut().enumerate() {
         rest.finish_buffered_batch()?;
         while let Some(whole) = rest.next_completed_batch() {
-            let _timer = send_time.timer();
-            let _ = senders[output].send(Ok(whole)).await;
+            outbox.push(output, whole);
         }
     }
+    outbox.drain().await;
     Ok(())
+}
+
+/// One input's whole batches not yet taken by their outputs, a queue per output,
+/// their bytes held in a reservation. Sends go to whichever outputs have room;
+/// the input waits only when the queues are over the cap (or the pool refuses
+/// them), and then only until any one output takes a batch.
+struct Outbox<'a> {
+    senders: &'a [Sender],
+    queues: Vec<VecDeque<RecordBatch>>,
+    reservation: MemoryReservation,
+    bytes: usize,
+    cap: usize,
+    refused: bool,
+    send_time: datafusion::physical_plan::metrics::Time,
+}
+
+impl<'a> Outbox<'a> {
+    fn new(
+        senders: &'a [Sender],
+        reservation: MemoryReservation,
+        cap: usize,
+        send_time: datafusion::physical_plan::metrics::Time,
+    ) -> Self {
+        Self {
+            senders,
+            queues: (0..senders.len()).map(|_| VecDeque::new()).collect(),
+            reservation,
+            bytes: 0,
+            cap,
+            refused: false,
+            send_time,
+        }
+    }
+
+    fn push(&mut self, output: usize, batch: RecordBatch) {
+        if self.senders[output].is_closed() {
+            // A closed output (its consumer gone) just stops getting rows.
+            return;
+        }
+        let size = batch.get_array_memory_size();
+        if self.reservation.try_grow(size).is_err() {
+            // Held anyway, unreserved; the input waits until it's under again.
+            self.refused = true;
+        }
+        self.bytes += size;
+        self.queues[output].push_back(batch);
+    }
+
+    /// Sends every queued batch whose output has room, without waiting.
+    fn send_ready(&mut self) {
+        for output in 0..self.senders.len() {
+            while !self.queues[output].is_empty() {
+                match self.senders[output].try_reserve() {
+                    Ok(permit) => {
+                        let batch = self.queues[output].pop_front().unwrap();
+                        self.release(batch.get_array_memory_size());
+                        permit.send(Ok(batch));
+                    }
+                    Err(mpsc::error::TrySendError::Full(())) => break,
+                    Err(mpsc::error::TrySendError::Closed(())) => self.discard(output),
+                }
+            }
+        }
+    }
+
+    /// While over the cap: waits for any output with queued batches to have
+    /// room, sends to it, then to every other output that has room.
+    async fn wait_while_full(&mut self) {
+        while self.bytes > self.cap || self.refused {
+            if !self.send_one().await {
+                return;
+            }
+            self.send_ready();
+        }
+    }
+
+    /// Everything queued, at the end of the input.
+    async fn drain(&mut self) {
+        while self.send_one().await {
+            self.send_ready();
+        }
+    }
+
+    /// Waits for whichever output with queued batches takes one first, and
+    /// sends it; false when nothing is queued.
+    async fn send_one(&mut self) -> bool {
+        let waiting: Vec<usize> = (0..self.queues.len())
+            .filter(|&o| !self.queues[o].is_empty())
+            .collect();
+        if waiting.is_empty() {
+            return false;
+        }
+        // Neither the timer nor a permit may hold `self` borrowed.
+        let send_time = self.send_time.clone();
+        let _timer = send_time.timer();
+        let senders = self.senders;
+        let reserves = waiting.iter().map(|&o| Box::pin(senders[o].reserve()));
+        let (permit, index, _) = futures::future::select_all(reserves).await;
+        let output = waiting[index];
+        match permit {
+            Ok(permit) => {
+                let batch = self.queues[output].pop_front().unwrap();
+                self.release(batch.get_array_memory_size());
+                permit.send(Ok(batch));
+            }
+            Err(_) => self.discard(output),
+        }
+        true
+    }
+
+    fn discard(&mut self, output: usize) {
+        for batch in std::mem::take(&mut self.queues[output]) {
+            self.release(batch.get_array_memory_size());
+        }
+    }
+
+    fn release(&mut self, size: usize) {
+        self.bytes -= size;
+        self.reservation.shrink(size.min(self.reservation.size()));
+        // After a refusal, catch the reservation up to what's held once the pool
+        // has room again.
+        if self.refused
+            && self
+                .reservation
+                .try_grow(self.bytes - self.reservation.size())
+                .is_ok()
+        {
+            self.refused = false;
+        }
+    }
 }
 
 impl DisplayAs for UnorderedRangeRepartitionExec {
