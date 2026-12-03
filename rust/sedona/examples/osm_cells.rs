@@ -57,8 +57,8 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use sedona::context::SedonaContext;
 use sedona::osm_areas::raw_area_cells_plan;
 use sedona::osm_cells::{
-    object_store_at, raw_node_cells_plan, raw_way_cells_plan, raw_way_cells_plan_dense,
-    write_cells, written,
+    object_store_at, raw_cells_plans_single_pass, raw_node_cells_plan, raw_way_cells_plan,
+    raw_way_cells_plan_dense, write_cells, written,
 };
 use sedona::osm_provider::scan_progress;
 
@@ -117,23 +117,58 @@ async fn main() -> Result<()> {
         only.as_deref()
             .is_none_or(|s| s.split(',').any(|w| w == stage))
     };
-    for (stage, file_name) in stages.into_iter().filter(|(stage, _)| wanted(stage)) {
-        let plan = match stage {
-            // SEDONA_WAY_NODES=sorted joins way refs to nodes by sorting
-            // instead of the node array, which needs ~107 GB for any extract.
-            "ways" if std::env::var("SEDONA_WAY_NODES").as_deref() == Ok("sorted") => {
-                raw_way_cells_plan(&ctx.ctx, &path).await?
-            }
-            "ways" => raw_way_cells_plan_dense(&ctx.ctx, &path).await?,
-            "nodes" => raw_node_cells_plan(&ctx.ctx, &path).await?,
-            _ => raw_area_cells_plan(&ctx.ctx, &path).await?,
-        };
-        let stage_start = Instant::now();
-        let (files, rows) = write_cells(plan.clone(), &ctx.ctx, cells, file_name).await?;
+    let stages: Vec<_> = stages
+        .into_iter()
+        .filter(|(stage, _)| wanted(stage))
+        .collect();
+    // All three stages in one pass over the file (OSM_CELLS_SINGLE_PASS=0: one
+    // pass per stage, in turn), unless the ways join by sorting.
+    let single_pass = stages.len() == 3
+        && std::env::var("OSM_CELLS_SINGLE_PASS").as_deref() != Ok("0")
+        && std::env::var("SEDONA_WAY_NODES").as_deref() != Ok("sorted");
+    let mut runs = Vec::new();
+    if single_pass {
+        note("one pass for ways, nodes and areas".into());
+        let plans = raw_cells_plans_single_pass(&ctx.ctx, &path).await?;
+        runs.extend(stages.iter().zip(plans).map(|(&(s, f), p)| (s, f, p)));
+    } else {
+        for &(stage, file_name) in &stages {
+            let plan = match stage {
+                // SEDONA_WAY_NODES=sorted joins way refs to nodes by sorting
+                // instead of the node array, which needs ~107 GB for any extract.
+                "ways" if std::env::var("SEDONA_WAY_NODES").as_deref() == Ok("sorted") => {
+                    raw_way_cells_plan(&ctx.ctx, &path).await?
+                }
+                "ways" => raw_way_cells_plan_dense(&ctx.ctx, &path).await?,
+                "nodes" => raw_node_cells_plan(&ctx.ctx, &path).await?,
+                _ => raw_area_cells_plan(&ctx.ctx, &path).await?,
+            };
+            runs.push((stage, file_name, plan));
+        }
+    }
+    let write = |(stage, file_name, plan): (&'static str, &'static str, Arc<dyn ExecutionPlan>)| {
+        let ctx = &ctx.ctx;
+        async move {
+            let stage_start = Instant::now();
+            let written = write_cells(plan.clone(), ctx, cells, file_name).await;
+            let took = stage_start.elapsed().as_secs_f64();
+            (stage, plan, written, took, start.elapsed().as_secs_f64())
+        }
+    };
+    // A single pass's plans feed each other, so they run at once.
+    let results = if single_pass {
+        futures::future::join_all(runs.into_iter().map(write)).await
+    } else {
+        let mut results = Vec::new();
+        for run in runs {
+            results.push(write(run).await);
+        }
+        results
+    };
+    for (stage, plan, written, took, at) in results {
+        let (files, rows) = written?;
         note(format!(
-            "{stage}: {rows} rows in {files} files, {:.1} s (at {:.1} s)",
-            stage_start.elapsed().as_secs_f64(),
-            start.elapsed().as_secs_f64()
+            "{stage}: {rows} rows in {files} files, {took:.1} s (at {at:.1} s)"
         ));
         let summary = format!(
             "{}\n{}",

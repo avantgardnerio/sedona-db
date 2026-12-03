@@ -95,6 +95,26 @@ pub async fn raw_area_cells_plan(
     ctx: &SessionContext,
     path: &str,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    let multipolygons = collect_multipolygons(ctx, path).await?;
+    let scan = |sql: String| async move { ctx.sql(&sql).await?.create_physical_plan().await };
+    let ways = scan(format!("SELECT id, refs, tags FROM sd_osm_ways('{path}')")).await?;
+    let nodes = scan(format!("SELECT id, lat, lon FROM sd_osm_nodes('{path}')")).await?;
+    let members = multipolygons.clone();
+    let ways: Arc<dyn ExecutionPlan> = Arc::new(BatchMapExec::try_new(
+        "MemberWays",
+        ways.clone(),
+        ways.schema(),
+        Arc::new(move |batch| member_ways(batch, &members)),
+    )?);
+    let ways: Arc<dyn ExecutionPlan> = Arc::new(WayNodesExec::try_new(ways, nodes)?);
+    area_pieces_plan(ways, multipolygons)
+}
+
+/// The file's multipolygon relations, read first: which ways the areas need.
+pub(crate) async fn collect_multipolygons(
+    ctx: &SessionContext,
+    path: &str,
+) -> Result<Arc<Multipolygons>> {
     let relations = ctx
         .sql(&format!(
             "SELECT id, tags, member_types, member_refs, member_roles \
@@ -109,26 +129,26 @@ pub async fn raw_area_cells_plan(
         multipolygons.relations.len(),
         multipolygons.by_way.len()
     );
+    Ok(multipolygons)
+}
 
-    let scan = |sql: String| async move { ctx.sql(&sql).await?.create_physical_plan().await };
-    let ways = scan(format!("SELECT id, refs, tags FROM sd_osm_ways('{path}')")).await?;
-    let nodes = scan(format!("SELECT id, lat, lon FROM sd_osm_nodes('{path}')")).await?;
-    let members = multipolygons.clone();
-    let ways: Arc<dyn ExecutionPlan> = Arc::new(BatchMapExec::try_new(
-        "MemberWays",
-        ways.clone(),
-        ways.schema(),
-        Arc::new(move |batch| {
-            let ids = batch.column(0).as_primitive::<Int64Type>();
-            let keep: BooleanArray = ids
-                .values()
-                .iter()
-                .map(|id| Some(members.by_way.contains_key(id)))
-                .collect();
-            Ok(filter_record_batch(batch, &keep)?)
-        }),
-    )?);
-    let ways: Arc<dyn ExecutionPlan> = Arc::new(WayNodesExec::try_new(ways, nodes)?);
+/// The rows of `batch` (way id first) whose ways are members of a multipolygon.
+pub(crate) fn member_ways(batch: &RecordBatch, members: &Multipolygons) -> Result<RecordBatch> {
+    let ids = batch.column(0).as_primitive::<Int64Type>();
+    let keep: BooleanArray = ids
+        .values()
+        .iter()
+        .map(|id| Some(members.by_way.contains_key(id)))
+        .collect();
+    Ok(filter_record_batch(batch, &keep)?)
+}
+
+/// Member ways with their coordinates ([`WayNodesExec`]'s rows) → area pieces,
+/// routed by cell.
+pub(crate) fn area_pieces_plan(
+    ways: Arc<dyn ExecutionPlan>,
+    multipolygons: Arc<Multipolygons>,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let members = multipolygons.clone();
     let rows: Arc<dyn ExecutionPlan> = Arc::new(BatchMapExec::try_new(
         "ByRelation",
@@ -154,7 +174,7 @@ pub async fn raw_area_cells_plan(
 /// The file's multipolygon relations: their tags and member ways, and which
 /// relations each member way is in.
 #[derive(Debug, Default)]
-struct Multipolygons {
+pub(crate) struct Multipolygons {
     relations: HashMap<i64, Multipolygon>,
     by_way: HashMap<i64, Vec<i64>>,
 }

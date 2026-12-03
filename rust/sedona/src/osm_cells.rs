@@ -41,9 +41,12 @@ use std::sync::Arc;
 use arrow_array::builder::{BinaryBuilder, StringBuilder, UInt64Builder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
-use arrow_array::{Array, ArrayRef, Float64Array, MapArray, RecordBatch, StringArray, StructArray};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Float64Array, MapArray, RecordBatch, StringArray, StructArray,
+};
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, SortOptions};
 use bytes::Bytes;
+use datafusion::arrow::compute::filter_record_batch;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{internal_err, JoinType, NullEquality, Result, ScalarValue};
 use datafusion::datasource::listing::ListingTableUrl;
@@ -75,11 +78,13 @@ use s2::region::RegionCoverer;
 
 use crate::buffer::BufferExec;
 use crate::object_storage::ensure_object_store_registered;
+use crate::osm_areas::{area_pieces_plan, collect_multipolygons, member_ways};
 use crate::osm_lines::WayLinesExec;
 use crate::osm_provider::{node_partition_cuts, way_partition_cuts};
 use crate::osm_way_nodes::WayNodesExec;
 use crate::range_repartition::OrderedRangeRepartitionExec;
 use crate::range_sketch::{KeySketchExec, KeyStats};
+use crate::tee::tee;
 use crate::unordered_range_repartition::UnorderedRangeRepartitionExec;
 
 /// The S2 level of the output files' cells (~140 km).
@@ -284,6 +289,74 @@ pub async fn raw_node_cells_plan(
         Arc::new(raw_node_rows),
     )?);
     route_by_cell(rows)
+}
+
+/// The ways, nodes and areas plans of [`raw_way_cells_plan_dense`],
+/// [`raw_node_cells_plan`] and [`crate::osm_areas::raw_area_cells_plan`] from
+/// one pass over `path`: relations read first, then one node scan that fills
+/// the node array and tees the tagged nodes off to the nodes plan, and one way
+/// scan whose ways, with their coordinates, also tee the multipolygons' member
+/// ways off to the areas plan. The three must run at once (see [`tee`]).
+pub async fn raw_cells_plans_single_pass(
+    ctx: &SessionContext,
+    path: &str,
+) -> Result<[Arc<dyn ExecutionPlan>; 3]> {
+    let multipolygons = collect_multipolygons(ctx, path).await?;
+    let scan = |sql: String| async move { ctx.sql(&sql).await?.create_physical_plan().await };
+    // id, lat, lon first, as the node array reads them; tags for the side.
+    let nodes = scan(format!(
+        "SELECT id, lat, lon, tags FROM sd_osm_nodes('{path}')"
+    ))
+    .await?;
+    let ns = nodes.schema();
+    let tagged_schema = Arc::new(Schema::new(vec![
+        ns.field(0).clone(),
+        ns.field(2).clone(),
+        ns.field(1).clone(),
+        ns.field(3).clone(),
+    ]));
+    let side_schema = tagged_schema.clone();
+    let (nodes, tagged) = tee(
+        nodes,
+        "tagged nodes",
+        tagged_schema,
+        Arc::new(move |batch| {
+            let offsets = batch.column(3).as_map().value_offsets();
+            let keep: BooleanArray = offsets.windows(2).map(|w| Some(w[1] > w[0])).collect();
+            let kept = filter_record_batch(batch, &keep)?;
+            let columns = [0, 2, 1, 3].map(|c| kept.column(c).clone()).to_vec();
+            Ok(Some(RecordBatch::try_new(side_schema.clone(), columns)?))
+        }),
+    );
+
+    let nodes = project(nodes, &["id", "lat", "lon"])?;
+    let ways = scan(format!("SELECT id, refs, tags FROM sd_osm_ways('{path}')")).await?;
+    let ways: Arc<dyn ExecutionPlan> = Arc::new(WayNodesExec::try_new(ways, nodes)?);
+    let members = multipolygons.clone();
+    let (ways, member_ways_source) = tee(
+        ways.clone(),
+        "member ways",
+        ways.schema(),
+        Arc::new(move |batch| Ok(Some(member_ways(batch, &members)?))),
+    );
+
+    let way_rows: Arc<dyn ExecutionPlan> = Arc::new(BatchMapExec::try_new(
+        "RawWayRows",
+        ways,
+        raw_way_rows_schema(),
+        Arc::new(raw_way_rows),
+    )?);
+    let node_rows: Arc<dyn ExecutionPlan> = Arc::new(BatchMapExec::try_new(
+        "RawNodeRows",
+        tagged,
+        raw_node_rows_schema(),
+        Arc::new(raw_node_rows),
+    )?);
+    Ok([
+        route_by_cell(way_rows)?,
+        route_by_cell(node_rows)?,
+        area_pieces_plan(member_ways_source, multipolygons)?,
+    ])
 }
 
 /// Sorts rows by `(coarse, cell)` and routes them so that each level-6 cell is

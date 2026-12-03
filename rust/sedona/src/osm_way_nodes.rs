@@ -30,7 +30,7 @@
 //! the pool can't hold it, and sorts after it spill within what's left. A ref to a node the file doesn't have is dropped, and
 //! a way left with no nodes is dropped, as the inner joins did.
 use std::fmt::{self, Formatter};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -42,7 +42,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::compute::filter;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{internal_err, DataFusionError, Result};
+use datafusion::common::{internal_datafusion_err, internal_err, DataFusionError, Result};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::expressions::Column;
@@ -79,7 +79,10 @@ pub struct WayNodesExec {
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
     /// Built by whichever partition runs first; the others wait for it.
-    locations: Arc<OnceCell<Arc<Locations>>>,
+    /// Emptied when the last partition's ways end.
+    locations: Arc<OnceCell<Mutex<Option<Arc<Locations>>>>>,
+    /// Way partitions not yet ended.
+    remaining: Arc<AtomicUsize>,
 }
 
 impl WayNodesExec {
@@ -119,12 +122,15 @@ impl WayNodesExec {
             ways.boundedness(),
         );
         Ok(Self {
-            ways,
             nodes,
             schema,
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
             locations: Arc::new(OnceCell::new()),
+            remaining: Arc::new(AtomicUsize::new(
+                ways.output_partitioning().partition_count(),
+            )),
+            ways,
         })
     }
 }
@@ -182,24 +188,50 @@ impl ExecutionPlan for WayNodesExec {
         ctx: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let (nodes, once) = (self.nodes.clone(), self.locations.clone());
+        let remaining = self.remaining.clone();
         let ways = self.ways.clone();
         let schema = self.schema.clone();
         let metrics = BaselineMetrics::new(&self.metrics, partition);
         let stream = futures::stream::once(async move {
-            let locations = once
-                .get_or_try_init(|| build_locations(nodes, ctx.clone()))
-                .await?
-                .clone();
+            let slot = once
+                .get_or_try_init(|| async {
+                    let locations = build_locations(nodes, ctx.clone()).await?;
+                    Ok::<_, DataFusionError>(Mutex::new(Some(locations)))
+                })
+                .await?;
+            let locations = slot.lock().unwrap().clone().ok_or_else(|| {
+                internal_datafusion_err!("WayNodesExec: node array already freed")
+            })?;
             let ways = ways.execute(partition, ctx)?;
-            Ok::<_, DataFusionError>(ways.map(move |batch| {
-                let timer = metrics.elapsed_compute().timer();
-                let out = batch.and_then(|b| look_up(&b, &locations, &schema));
-                timer.done();
-                if let Ok(out) = &out {
-                    metrics.record_output(out.num_rows());
-                }
-                out
-            }))
+            // The array goes back to the pool when the last partition's ways
+            // end: the sorts after it get its memory.
+            let state = (ways, Some(locations), once, remaining);
+            Ok::<_, DataFusionError>(futures::stream::unfold(
+                state,
+                move |(mut ways, mut locations, once, remaining)| {
+                    let (schema, metrics) = (schema.clone(), metrics.clone());
+                    async move {
+                        locations.as_ref()?;
+                        let Some(batch) = ways.next().await else {
+                            drop(locations.take());
+                            if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                if let Some(slot) = once.get() {
+                                    slot.lock().unwrap().take();
+                                }
+                            }
+                            return None;
+                        };
+                        let found = locations.as_ref()?;
+                        let timer = metrics.elapsed_compute().timer();
+                        let out = batch.and_then(|b| look_up(&b, found, &schema));
+                        timer.done();
+                        if let Ok(out) = &out {
+                            metrics.record_output(out.num_rows());
+                        }
+                        Some((out, (ways, locations, once, remaining)))
+                    }
+                },
+            ))
         })
         .try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(
