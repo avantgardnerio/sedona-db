@@ -43,13 +43,15 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
 use arrow_array::{Array, ArrayRef, Float64Array, MapArray, RecordBatch, StringArray, StructArray};
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, SortOptions};
+use bytes::Bytes;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{internal_err, JoinType, NullEquality, Result, ScalarValue};
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::TaskContext;
-use datafusion::parquet::arrow::AsyncArrowWriter;
+use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::basic::{Compression, ZstdLevel};
 use datafusion::parquet::file::properties::WriterProperties;
+use datafusion::parquet::schema::types::ColumnPath;
 use datafusion::physical_expr::expressions::col;
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::joins::SortMergeJoinExec;
@@ -999,9 +1001,14 @@ async fn write_partition(
     file_name: &str,
 ) -> Result<(usize, usize)> {
     let file_schema = Arc::new(Schema::new(stream.schema().fields()[1..].to_vec()));
+    // Dictionaries only for tags, which repeat: coordinates, refs, ids and
+    // cells almost never do, and building a dictionary for them only to give
+    // up on it was ~8% of the ways stage's CPU.
     let mut props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::default()))
-        .set_max_row_group_row_count(Some(ROW_GROUP_SIZE));
+        .set_max_row_group_row_count(Some(ROW_GROUP_SIZE))
+        .set_dictionary_enabled(false)
+        .set_column_dictionary_enabled(ColumnPath::from("tags"), true);
     if file_schema.column_with_name("geom").is_some() {
         props = props.set_key_value_metadata(Some(vec![
             datafusion::parquet::file::metadata::KeyValue::new(
@@ -1012,7 +1019,9 @@ async fn write_partition(
     }
     let props = props.build();
     let (mut files, mut rows) = (0, 0);
-    let mut current: Option<(u64, AsyncArrowWriter<BufWriter>)> = None;
+    // The largest row group's bytes so far, shared by this partition's files.
+    let mut capacity = 0;
+    let mut current: Option<(u64, CellFile)> = None;
     while let Some(batch) = stream.next().await {
         let batch = batch?;
         let coarse = batch
@@ -1027,7 +1036,7 @@ async fn write_partition(
             }
             if current.as_ref().map(|(c, _)| *c) != Some(cell) {
                 if let Some((_, writer)) = current.take() {
-                    writer.close().await?;
+                    writer.close(&mut capacity).await?;
                 }
                 let token = CellID(cell).to_token();
                 let path = prefix
@@ -1037,7 +1046,7 @@ async fn write_partition(
                 let file = BufWriter::new(store.clone(), path);
                 current = Some((
                     cell,
-                    AsyncArrowWriter::try_new(file, file_schema.clone(), Some(props.clone()))?,
+                    CellFile::try_new(file, file_schema.clone(), props.clone(), capacity)?,
                 ));
                 files += 1;
                 FILES_WRITTEN.fetch_add(1, Ordering::Relaxed);
@@ -1046,7 +1055,10 @@ async fn write_partition(
             let columns = slice.columns()[1..].to_vec();
             let (_, writer) = current.as_mut().expect("writer just opened");
             writer
-                .write(&RecordBatch::try_new(file_schema.clone(), columns)?)
+                .write(
+                    &RecordBatch::try_new(file_schema.clone(), columns)?,
+                    &mut capacity,
+                )
                 .await?;
             rows += end - start;
             ROWS_WRITTEN.fetch_add(end - start, Ordering::Relaxed);
@@ -1054,7 +1066,52 @@ async fn write_partition(
         }
     }
     if let Some((_, writer)) = current.take() {
-        writer.close().await?;
+        writer.close(&mut capacity).await?;
     }
     Ok((files, rows))
+}
+
+/// A cell file being written: what `AsyncArrowWriter` does, except that each
+/// row group is encoded into a buffer allocated at the largest row group's size
+/// so far (`capacity`), not grown from empty by doubling, and handed to the
+/// upload as is.
+struct CellFile {
+    writer: ArrowWriter<Vec<u8>>,
+    upload: BufWriter,
+}
+
+impl CellFile {
+    fn try_new(
+        upload: BufWriter,
+        schema: SchemaRef,
+        props: WriterProperties,
+        capacity: usize,
+    ) -> Result<Self> {
+        let writer = ArrowWriter::try_new(Vec::with_capacity(capacity), schema, Some(props))?;
+        Ok(Self { writer, upload })
+    }
+
+    async fn write(&mut self, batch: &RecordBatch, capacity: &mut usize) -> Result<()> {
+        let before = self.writer.flushed_row_groups().len();
+        self.writer.write(batch)?;
+        if self.writer.flushed_row_groups().len() != before {
+            self.send(capacity).await?;
+        }
+        Ok(())
+    }
+
+    async fn close(mut self, capacity: &mut usize) -> Result<()> {
+        self.writer.finish()?;
+        self.send(capacity).await?;
+        tokio::io::AsyncWriteExt::shutdown(&mut self.upload).await?;
+        Ok(())
+    }
+
+    /// The bytes encoded so far to the upload, in a fresh buffer's place.
+    async fn send(&mut self, capacity: &mut usize) -> Result<()> {
+        let encoded = std::mem::replace(self.writer.inner_mut(), Vec::with_capacity(*capacity));
+        *capacity = (*capacity).max(encoded.len());
+        self.upload.put(Bytes::from(encoded)).await?;
+        Ok(())
+    }
 }
